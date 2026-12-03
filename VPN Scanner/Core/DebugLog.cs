@@ -5,9 +5,10 @@ namespace VpnScanner.Core;
 public static class DebugLog
 {
     private static readonly object Sync = new();
-    public static string LogPath { get; } = Path.Combine(
+    public static string LogDirectory { get; } = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "VpnScanner", "Logs", "debug.log");
+        "VpnScanner", "Logs");
+    public static string LogPath { get; } = Path.Combine(LogDirectory, "debug.log");
 
     public static void Write(string message)
     {
@@ -15,8 +16,7 @@ public static class DebugLog
         {
             lock (Sync)
             {
-                var directory = Path.GetDirectoryName(LogPath);
-                if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
+                Directory.CreateDirectory(LogDirectory);
                 File.AppendAllText(LogPath, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] {message}{Environment.NewLine}");
             }
         }
@@ -28,4 +28,32 @@ public static class DebugLog
 
     public static void WriteException(string context, Exception exception)
         => Write($"ERROR: {context}{Environment.NewLine}{exception}");
+
+    public static string ReadAll()
+    {
+        try
+        {
+            lock (Sync)
+            {
+                if (!File.Exists(LogPath)) return "No diagnostic log entries recorded yet.";
+                return File.ReadAllText(LogPath);
+            }
+        }
+        catch (Exception ex)
+        {
+            return $"Unable to read log file ({LogPath}): {ex.Message}";
+        }
+    }
+
+    public static void Clear()
+    {
+        try
+        {
+            lock (Sync)
+            {
+                if (File.Exists(LogPath)) File.WriteAllText(LogPath, string.Empty);
+            }
+        }
+        catch { }
+    }
 }

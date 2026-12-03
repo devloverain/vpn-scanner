@@ -15,8 +15,8 @@ public partial class App : Application
         DispatcherUnhandledException += (_, args) =>
         {
             DebugLog.WriteException("Unhandled WPF dispatcher exception", args.Exception);
-            MessageBox.Show($"An unexpected error occurred. Details were saved to:\n{DebugLog.LogPath}\n\n{args.Exception.Message}",
-                "VPN Scanner error", MessageBoxButton.OK, MessageBoxImage.Error);
+            ShowThemedError("VPN Scanner error",
+                $"An unexpected error occurred. Details were saved to:\n{DebugLog.LogPath}\n\n{args.Exception.Message}");
             args.Handled = true;
         };
 
@@ -45,9 +45,21 @@ public partial class App : Application
         catch (Exception ex)
         {
             DebugLog.WriteException("Failed while creating splash window", ex);
-            MessageBox.Show($"VPN Scanner could not start. Log file:\n{DebugLog.LogPath}\n\n{ex.Message}",
-                "VPN Scanner startup failed", MessageBoxButton.OK, MessageBoxImage.Error);
+            ShowThemedError("VPN Scanner startup failed",
+                $"VPN Scanner could not start. Log file:\n{DebugLog.LogPath}\n\n{ex.Message}");
             Shutdown(-1);
+        }
+    }
+
+    private static void ShowThemedError(string title, string message)
+    {
+        try
+        {
+            DarkDialog.Show(Current?.MainWindow, title, message, DarkDialogKind.Error);
+        }
+        catch
+        {
+            MessageBox.Show(message, title, MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
 }

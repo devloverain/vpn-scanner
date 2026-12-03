@@ -417,6 +417,7 @@ public sealed class CoreBridge : IDisposable
         {
             try
             {
+                DebugLog.Write($"RouteNodeAsync(TUN): connecting to {node.Protocol} {node.Address}:{node.Port} ({node.Remark})");
                 if (enableSystemProxy) throw new InvalidOperationException("Choose either TUN or system proxy mode.");
                 if (!IsRunningAsAdmin()) throw new InvalidOperationException("TUN mode requires administrator rights. Exit VPN Scanner and run it as administrator.");
                 var addresses = IPAddress.TryParse(node.Address, out var literal)
@@ -468,6 +469,7 @@ public sealed class CoreBridge : IDisposable
             }
             catch (Exception ex)
             {
+                DebugLog.WriteException("RouteNodeAsync(TUN) failed", ex);
                 var failedTun = Interlocked.Exchange(ref _localTun, null);
                 if (failedTun != null) await failedTun.DisposeAsync().ConfigureAwait(false);
                 StopLocalProxyCore();
@@ -548,19 +550,22 @@ public sealed class CoreBridge : IDisposable
             // Fallback: NetCore REST API not active. Start local proxy core via Xray.
             try
             {
+                DebugLog.Write($"RouteNodeAsync(Proxy): starting local Xray for {node.Protocol} {node.Address}:{node.Port} ({node.Remark})");
                 StopLocalProxyCore();
                 _localProxy = await XrayBatchRunner.StartAsync(ScannerSettings.BundledXrayPath,
                     [new ScanResult(node)], 6000, ct, httpProxy: true).ConfigureAwait(false);
                 int localPort = _localProxy.Routes[0].LocalPort;
+                DebugLog.Write($"RouteNodeAsync(Proxy): Xray listening on 127.0.0.1:{localPort}, verifying connectivity...");
                 using var handler = new HttpClientHandler { Proxy = new System.Net.WebProxy("127.0.0.1", localPort) };
                 using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(6) };
                 using var response = await client.GetAsync(new ScannerSettings().LatencyUrl, ct).ConfigureAwait(false);
                 if (response.StatusCode != System.Net.HttpStatusCode.NoContent)
-                    throw new InvalidOperationException("The proxy could not verify internet access.");
+                    throw new InvalidOperationException($"The proxy returned HTTP {(int)response.StatusCode} instead of 204.");
 
                 if (enableSystemProxy)
                 {
                     SystemProxyManager.Instance.ApplyProxy("127.0.0.1", localPort);
+                    DebugLog.Write($"RouteNodeAsync(Proxy): Windows System Proxy applied -> 127.0.0.1:{localPort}");
                 }
 
                 lock (_lock)
@@ -581,6 +586,7 @@ public sealed class CoreBridge : IDisposable
             }
             catch (Exception ex)
             {
+                DebugLog.WriteException("RouteNodeAsync(Proxy) failed", ex);
                 StopLocalProxyCore();
                 if (SystemProxyManager.Instance.ActiveProxyServer != null) SystemProxyManager.Instance.ClearAndRestoreProxy();
                 lock (_lock)

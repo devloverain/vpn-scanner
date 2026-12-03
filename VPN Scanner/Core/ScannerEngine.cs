@@ -1048,7 +1048,11 @@ public sealed class ScannerEngine : IDisposable
     private static async Task SaveGeoHistoryAsync(
         IReadOnlyList<ScanResult> candidates, string outputFile, CancellationToken cancellationToken)
     {
-        var path = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(outputFile))!, "geo-history.json");
+        var outputDir = Path.GetDirectoryName(Path.GetFullPath(outputFile));
+        var fallbackDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "VpnScanner");
+        var path = Path.Combine(string.IsNullOrWhiteSpace(outputDir) ? fallbackDir : outputDir, "geo-history.json");
         Dictionary<string, List<string>> history;
         try
         {
@@ -1072,8 +1076,27 @@ public sealed class ScannerEngine : IDisposable
             }));
         }
 
-        await File.WriteAllTextAsync(path, JsonSerializer.Serialize(history, new JsonSerializerOptions { WriteIndented = true }),
-            new System.Text.UTF8Encoding(false), cancellationToken).ConfigureAwait(false);
+        var json = JsonSerializer.Serialize(history, new JsonSerializerOptions { WriteIndented = true });
+        try
+        {
+            var dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            await File.WriteAllTextAsync(path, json, new System.Text.UTF8Encoding(false), cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            DebugLog.WriteException($"SaveGeoHistoryAsync failed at {path}, falling back to LocalAppData", ex);
+            try
+            {
+                Directory.CreateDirectory(fallbackDir);
+                var fallbackPath = Path.Combine(fallbackDir, "geo-history.json");
+                await File.WriteAllTextAsync(fallbackPath, json, new System.Text.UTF8Encoding(false), cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception fallbackEx)
+            {
+                DebugLog.WriteException("SaveGeoHistoryAsync fallback failed", fallbackEx);
+            }
+        }
     }
 
     private static IEnumerable<ScanResult> SortWorked(IEnumerable<ScanResult> worked)

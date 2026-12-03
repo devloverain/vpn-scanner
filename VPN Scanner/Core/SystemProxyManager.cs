@@ -214,11 +214,13 @@ public sealed class SystemProxyManager : IDisposable
                 {
                     key.SetValue("ProxyEnable", 1, RegistryValueKind.DWord);
                     key.SetValue("ProxyServer", proxyServer, RegistryValueKind.String);
+                    key.SetValue("ProxyOverride", "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;<local>", RegistryValueKind.String);
+                    key.DeleteValue("AutoConfigURL", false);
                 }
             }
-            catch
+            catch (Exception ex)
             {
-                // Ignored if permissions are restricted; WinINet options below will handle it
+                DebugLog.Write($"SystemProxyManager Registry write warning: {ex.Message}");
             }
 
             // 3. Set WinINet per-connection options for LAN and all active RAS connections

@@ -91,6 +91,12 @@
                         </StackPanel>
                     </Button>
                     <TextBlock Text="DIAGNOSTICS" Style="{StaticResource MetricLabelStyle}" Margin="8,22,0,8"/>
+                    <Button x:Name="LogsNavBtn" Style="{StaticResource SidebarNavButtonStyle}" Click="ShowLogs_Click" Margin="0,0,0,4">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="&#xE7BA;" FontFamily="Segoe MDL2 Assets" Width="23" VerticalAlignment="Center"/>
+                            <TextBlock Text="Full logs" VerticalAlignment="Center"/>
+                        </StackPanel>
+                    </Button>
                     <Button Style="{StaticResource SidebarNavButtonStyle}" Click="OpenPerformanceLogs_Click">
                         <StackPanel Orientation="Horizontal">
                             <TextBlock Text="&#xE9D9;" FontFamily="Segoe MDL2 Assets" Width="23" VerticalAlignment="Center"/>
@@ -583,6 +589,33 @@
                     </Border>
                     <Button Style="{StaticResource PrimaryButtonStyle}" Content="Save settings" Click="SaveSettings_Click" HorizontalAlignment="Left" Padding="18,9"/>
                 </StackPanel>
+            </Border>
+
+            <!-- FULL LOGS -->
+            <Border x:Name="LogsView" Style="{StaticResource CardStyle}" Visibility="Collapsed" Padding="20">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+                    <Grid Grid.Row="0" Margin="0,0,0,14">
+                        <StackPanel>
+                            <TextBlock Text="Diagnostic logs" FontSize="23" FontWeight="SemiBold"/>
+                            <TextBlock x:Name="LogsPathText" Text="Full runtime, scan, and connection logs" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Margin="0,5,0,0"/>
+                        </StackPanel>
+                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                            <Button x:Name="CopyLogsButton" Style="{StaticResource PrimaryButtonStyle}" Content="Copy logs" Click="CopyLogs_Click" Padding="14,7" Margin="0,0,7,0"/>
+                            <Button Style="{StaticResource SecondaryButtonStyle}" Content="Refresh" Click="RefreshLogs_Click" Padding="12,7" Margin="0,0,7,0"/>
+                            <Button Style="{StaticResource SecondaryButtonStyle}" Content="Clear" Click="ClearLogs_Click" Padding="12,7" Margin="0,0,7,0"/>
+                            <Button Style="{StaticResource SecondaryButtonStyle}" Content="Open folder" Click="OpenLogsFolder_Click" Padding="12,7" Margin="0,0,7,0"/>
+                            <Button Style="{StaticResource SecondaryButtonStyle}" Content="Done" Click="BackToMain_Click" Padding="12,7"/>
+                        </StackPanel>
+                    </Grid>
+                    <TextBox x:Name="FullLogsBox" Grid.Row="1" IsReadOnly="True" AcceptsReturn="True" TextWrapping="NoWrap"
+                             VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
+                             Background="#0D1113" BorderBrush="{StaticResource BorderBrush}" Padding="12,10"
+                             FontFamily="Cascadia Code, Consolas" FontSize="11.5" Foreground="{StaticResource TextBrush}"/>
+                </Grid>
             </Border>
         </Grid>
 

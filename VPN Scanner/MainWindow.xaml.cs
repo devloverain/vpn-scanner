@@ -436,11 +436,12 @@ public partial class MainWindow : Window
         MainView.Visibility = Visibility.Collapsed;
         ConnectionsView.Visibility = Visibility.Collapsed;
         SettingsView.Visibility = Visibility.Collapsed;
+        LogsView.Visibility = Visibility.Collapsed;
         SourcesView.Visibility = Visibility.Visible;
         ConfigComposer.Visibility = Visibility.Collapsed;
         ToggleConfigsButtonText.Text = "Add configs";
         TopSourcesBtn.Tag = "Active";
-        DashboardNavBtn.Tag = SettingsNavBtn.Tag = ConnectionsNavBtn.Tag = null;
+        DashboardNavBtn.Tag = SettingsNavBtn.Tag = ConnectionsNavBtn.Tag = LogsNavBtn.Tag = null;
         AnimateIn(SourcesView);
     }
 
@@ -450,6 +451,7 @@ public partial class MainWindow : Window
         MainView.Visibility = Visibility.Collapsed;
         ConnectionsView.Visibility = Visibility.Collapsed;
         SourcesView.Visibility = Visibility.Collapsed;
+        LogsView.Visibility = Visibility.Collapsed;
         SettingsView.Visibility = Visibility.Visible;
         ConfigComposer.Visibility = Visibility.Collapsed;
         ToggleConfigsButtonText.Text = "Add configs";
@@ -457,6 +459,7 @@ public partial class MainWindow : Window
         DashboardNavBtn.Tag = null;
         SettingsNavBtn.Tag = "Active";
         ConnectionsNavBtn.Tag = null;
+        LogsNavBtn.Tag = null;
         AnimateIn(SettingsView);
     }
 
@@ -466,10 +469,12 @@ public partial class MainWindow : Window
         SourcesView.Visibility = Visibility.Collapsed;
         SettingsView.Visibility = Visibility.Collapsed;
         ConnectionsView.Visibility = Visibility.Collapsed;
+        LogsView.Visibility = Visibility.Collapsed;
         MainView.Visibility = Visibility.Visible;
         TopSourcesBtn.Tag = null;
         SettingsNavBtn.Tag = null;
         ConnectionsNavBtn.Tag = null;
+        LogsNavBtn.Tag = null;
         DashboardNavBtn.Tag = "Active";
         AnimateIn(MainView);
     }
@@ -479,7 +484,7 @@ public partial class MainWindow : Window
         var url = NewGitHubUrlBox.Text.Trim();
         if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url, UriKind.Absolute, out _))
         {
-            MessageBox.Show("Please enter a valid GitHub raw .txt URL.", "Invalid URL", MessageBoxButton.OK, MessageBoxImage.Warning);
+            DarkDialog.Show(this, "Invalid URL", "Please enter a valid raw .txt subscription URL.", DarkDialogKind.Warning);
             return;
         }
 
@@ -737,8 +742,9 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
+            DebugLog.WriteException("Scan failed", ex);
             PipelinePhaseText.Text = $"Error: {ex.Message}";
-            MessageBox.Show(ex.Message, "Scan Failed", MessageBoxButton.OK, MessageBoxImage.Error);
+            DarkDialog.Show(this, "Scan Failed", ex.Message, DarkDialogKind.Error);
         }
         finally
         {
@@ -1045,9 +1051,9 @@ public partial class MainWindow : Window
     private void ShowConnections()
     {
         SetSidebarVisible(false);
-        MainView.Visibility = SettingsView.Visibility = SourcesView.Visibility = Visibility.Collapsed;
+        MainView.Visibility = SettingsView.Visibility = SourcesView.Visibility = LogsView.Visibility = Visibility.Collapsed;
         ConnectionsView.Visibility = Visibility.Visible;
-        DashboardNavBtn.Tag = SettingsNavBtn.Tag = TopSourcesBtn.Tag = null;
+        DashboardNavBtn.Tag = SettingsNavBtn.Tag = TopSourcesBtn.Tag = LogsNavBtn.Tag = null;
         ConnectionsNavBtn.Tag = "Active";
         AnimateIn(ConnectionsView);
     }
@@ -1230,6 +1236,7 @@ public partial class MainWindow : Window
             BottomStatusDot.Fill = (Brush)FindResource("RoseBrush");
             BottomStatusText.Text = $"Connection failed: {session.StatusDescription}";
             UpdateTrayMenu();
+            DarkDialog.Show(this, "Connection failed", session.StatusDescription, DarkDialogKind.Error);
         }
     }
 
@@ -1401,7 +1408,68 @@ public partial class MainWindow : Window
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception)
         {
-            MessageBox.Show(this, ex.Message, "Could not open performance logs", MessageBoxButton.OK, MessageBoxImage.Warning);
+            DarkDialog.Show(this, "Could not open performance logs", ex.Message, DarkDialogKind.Warning);
+        }
+    }
+
+    private void ShowLogs_Click(object sender, RoutedEventArgs e)
+    {
+        SetSidebarVisible(true);
+        MainView.Visibility = ConnectionsView.Visibility = SourcesView.Visibility = SettingsView.Visibility = Visibility.Collapsed;
+        LogsView.Visibility = Visibility.Visible;
+        DashboardNavBtn.Tag = ConnectionsNavBtn.Tag = TopSourcesBtn.Tag = SettingsNavBtn.Tag = null;
+        LogsNavBtn.Tag = "Active";
+        LoadFullLogs();
+        AnimateIn(LogsView);
+    }
+
+    private void LoadFullLogs()
+    {
+        LogsPathText.Text = $"Log file: {DebugLog.LogPath}";
+        var sb = new System.Text.StringBuilder();
+        sb.AppendLine($"VPN Scanner v{typeof(MainWindow).Assembly.GetName().Version}");
+        sb.AppendLine($"OS: {Environment.OSVersion} | x64: {Environment.Is64BitOperatingSystem} | Admin: {CoreBridge.IsRunningAsAdmin()}");
+        sb.AppendLine($"Xray: {File.Exists(ScannerSettings.BundledXrayPath)} ({ScannerSettings.BundledXrayPath})");
+        sb.AppendLine($"TUN Core: {CoreBridge.IsWintunDriverAvailable()} (sing-box + wintun)");
+        sb.AppendLine($"Proxy Active: {SystemProxyManager.Instance.IsProxyApplied} ({SystemProxyManager.Instance.ActiveProxyServer ?? "none"})");
+        sb.AppendLine(new string('-', 72));
+        sb.AppendLine(DebugLog.ReadAll());
+        FullLogsBox.Text = sb.ToString();
+        FullLogsBox.ScrollToEnd();
+    }
+
+    private void RefreshLogs_Click(object sender, RoutedEventArgs e) => LoadFullLogs();
+
+    private void CopyLogs_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            Clipboard.SetText(FullLogsBox.Text);
+            BottomStatusText.Text = "Full diagnostic logs copied to clipboard.";
+            DarkDialog.Show(this, "Logs copied", "Full diagnostic logs have been copied to your clipboard.", DarkDialogKind.Success);
+        }
+        catch (Exception ex)
+        {
+            DarkDialog.Show(this, "Copy failed", ex.Message, DarkDialogKind.Error);
+        }
+    }
+
+    private void ClearLogs_Click(object sender, RoutedEventArgs e)
+    {
+        DebugLog.Clear();
+        LoadFullLogs();
+    }
+
+    private void OpenLogsFolder_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            Directory.CreateDirectory(DebugLog.LogDirectory);
+            Process.Start(new ProcessStartInfo(DebugLog.LogDirectory) { UseShellExecute = true });
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception)
+        {
+            DarkDialog.Show(this, "Could not open logs folder", ex.Message, DarkDialogKind.Warning);
         }
     }
 
