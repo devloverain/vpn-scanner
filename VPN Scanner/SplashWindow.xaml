@@ -1,0 +1,102 @@
+<Window x:Class="VpnScanner.SplashWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="VPN Scanner"
+        Width="480" Height="310"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        WindowStartupLocation="CenterScreen"
+        ShowInTaskbar="False"
+        Topmost="True">
+
+    <Border CornerRadius="18" Background="#141719" BorderBrush="#373F40" BorderThickness="1.5" Margin="14">
+        <Border.Effect>
+            <DropShadowEffect BlurRadius="26" ShadowDepth="0" Opacity="0.7" Color="#000000" />
+        </Border.Effect>
+        <Grid Margin="28">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="*" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+
+            <!-- Center Animated Shield & Radar Rings -->
+            <StackPanel Grid.Row="0" HorizontalAlignment="Center" VerticalAlignment="Center">
+                <Grid Width="96" Height="96" HorizontalAlignment="Center">
+                    <!-- Outer Spinning Radar Ring -->
+                    <Ellipse Width="96" Height="96" StrokeThickness="2.2" StrokeDashArray="8 5" RenderTransformOrigin="0.5,0.5">
+                        <Ellipse.Stroke>
+                            <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                                <GradientStop Color="#98FF54" Offset="0" />
+                                <GradientStop Color="#51DF2B" Offset="1" />
+                            </LinearGradientBrush>
+                        </Ellipse.Stroke>
+                        <Ellipse.RenderTransform>
+                            <RotateTransform x:Name="OuterSpin" Angle="0" />
+                        </Ellipse.RenderTransform>
+                        <Ellipse.Triggers>
+                            <EventTrigger RoutedEvent="Loaded">
+                                <BeginStoryboard>
+                                    <Storyboard RepeatBehavior="Forever">
+                                        <DoubleAnimation Storyboard.TargetName="OuterSpin" Storyboard.TargetProperty="Angle" From="0" To="360" Duration="0:0:4.5" />
+                                    </Storyboard>
+                                </BeginStoryboard>
+                            </EventTrigger>
+                        </Ellipse.Triggers>
+                    </Ellipse>
+
+                    <!-- Inner Counter-Spinning Ring -->
+                    <Ellipse Width="74" Height="74" StrokeThickness="1.5" StrokeDashArray="3 4" Opacity="0.6" RenderTransformOrigin="0.5,0.5">
+                        <Ellipse.Stroke>
+                            <SolidColorBrush Color="#51DF2B" />
+                        </Ellipse.Stroke>
+                        <Ellipse.RenderTransform>
+                            <RotateTransform x:Name="InnerSpin" Angle="0" />
+                        </Ellipse.RenderTransform>
+                        <Ellipse.Triggers>
+                            <EventTrigger RoutedEvent="Loaded">
+                                <BeginStoryboard>
+                                    <Storyboard RepeatBehavior="Forever">
+                                        <DoubleAnimation Storyboard.TargetName="InnerSpin" Storyboard.TargetProperty="Angle" From="360" To="0" Duration="0:0:6" />
+                                    </Storyboard>
+                                </BeginStoryboard>
+                            </EventTrigger>
+                        </Ellipse.Triggers>
+                    </Ellipse>
+
+                    <!-- Vector Shield Core -->
+                    <Border Width="52" Height="52" CornerRadius="14" Background="#202628" BorderBrush="#373F40" BorderThickness="1">
+                        <Path Data="M 18,4 L 30,9 V 18.5 C 30,25.8 25,30.6 18,33 C 11,30.6 6,25.8 6,18.5 V 9 Z"
+                              StrokeThickness="2" Fill="#1F98FF54" HorizontalAlignment="Center" VerticalAlignment="Center">
+                            <Path.Stroke>
+                                <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                                    <GradientStop Color="#98FF54" Offset="0" />
+                                    <GradientStop Color="#51DF2B" Offset="1" />
+                                </LinearGradientBrush>
+                            </Path.Stroke>
+                        </Path>
+                    </Border>
+                </Grid>
+
+                <TextBlock Text="VPN Scanner" FontSize="24" FontWeight="Bold" HorizontalAlignment="Center" Margin="0,14,0,2" Foreground="#F4F4F6" />
+                <TextBlock Text="NetCore Routing &amp; Xray Verification Suite" FontSize="12" HorizontalAlignment="Center" Foreground="#9CA3AF" />
+            </StackPanel>
+
+            <!-- Status Line -->
+            <TextBlock x:Name="SplashStatusText" Grid.Row="1" Text="Initializing Xray Core &amp; GitHub Configs..." FontSize="11.5" Foreground="#9CA3AF" HorizontalAlignment="Center" Margin="0,0,0,10" />
+
+            <!-- Animated Progress Bar -->
+            <Border Grid.Row="2" Height="6" Background="#252B2E" CornerRadius="3" ClipToBounds="True">
+                <Border x:Name="SplashBar" HorizontalAlignment="Left" Width="0" CornerRadius="3">
+                    <Border.Background>
+                        <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+                            <GradientStop Color="#98FF54" Offset="0" />
+                            <GradientStop Color="#51DF2B" Offset="1" />
+                        </LinearGradientBrush>
+                    </Border.Background>
+                </Border>
+            </Border>
+        </Grid>
+    </Border>
+</Window>

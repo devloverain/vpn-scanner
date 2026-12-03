@@ -1,0 +1,18 @@
+# .NET / Visual Studio / Rider
+bin/
+obj/
+.vs/
+.idea/
+*.user
+*.suo
+*.log
+
+# Build & Installer Artifacts
+publish/
+installer/Output/
+*.zip
+
+# Runtime & Cache
+subscriptions/
+config.json
+worked.txt

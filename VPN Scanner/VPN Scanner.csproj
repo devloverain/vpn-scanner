@@ -1,0 +1,39 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+    <PropertyGroup>
+        <OutputType>WinExe</OutputType>
+        <TargetFramework>net10.0-windows</TargetFramework>
+        <Nullable>enable</Nullable>
+        <ImplicitUsings>enable</ImplicitUsings>
+        <UseWPF>true</UseWPF>
+        <UseWindowsForms>true</UseWindowsForms>
+        <EnableWindowsTargeting>true</EnableWindowsTargeting>
+        <AssemblyName>VpnScanner</AssemblyName>
+        <RootNamespace>VpnScanner</RootNamespace>
+        <Version>2.1.5</Version>
+        <Product>VPN Scanner</Product>
+        <Company>VPN Scanner</Company>
+        <Description>VPN Scanner — Unified Proxy Subscription Scanner, Quality Verifier, and NetCore Routing Suite</Description>
+        <ApplicationIcon>Assets\app_icon.ico</ApplicationIcon>
+        <Platforms>AnyCPU</Platforms>
+    </PropertyGroup>
+
+    <ItemGroup>
+        <Using Remove="System.Drawing" />
+        <Using Remove="System.Windows.Forms" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <Resource Include="Assets\icons_atlas.png" />
+        <Resource Include="Assets\app_icon.ico" />
+        <Resource Include="Assets\World\*.png;Assets\World\world.json" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <None Update="Core\xray.exe" Condition="Exists('Core\xray.exe')" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+        <None Update="Core\geoip.dat" Condition="Exists('Core\geoip.dat')" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+        <None Update="Core\geosite.dat" Condition="Exists('Core\geosite.dat')" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+        <None Update="Core\sing-box.exe;Core\wintun.dll;Core\sing-box.LICENSE.txt;Core\wintun.LICENSE.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    </ItemGroup>
+
+</Project>
