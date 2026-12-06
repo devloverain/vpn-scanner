@@ -1,4 +1,9 @@
-﻿using System.Runtime.InteropServices;
+﻿using System.Diagnostics;
+using System.IO;
+using System.Net.NetworkInformation;
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.Win32;
 
 namespace VpnScanner.Core;
@@ -97,22 +102,46 @@ public sealed class SystemProxyManager : IDisposable
 
     #endregion
 
+    private sealed class PersistedProxyState
+    {
+        public int OwnerPid { get; set; }
+        public string? AppliedProxyServer { get; set; }
+        public DateTime AppliedAtUtc { get; set; }
+        public ProxySettingsBackup Backup { get; set; } = new();
+    }
+
     private static readonly Lazy<SystemProxyManager> _lazyInstance = new(() => new SystemProxyManager());
     public static SystemProxyManager Instance => _lazyInstance.Value;
 
+    private static string DefaultBackupFilePath => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "VpnScanner",
+        "proxy-backup.json");
+
     private readonly object _lock = new();
     private readonly ProxySettingsBackup _backup = new();
+    private readonly string _backupFilePath;
     private bool _isDisposed;
 
     public bool IsProxyApplied { get; private set; }
     public string? ActiveProxyServer { get; private set; }
     public ProxySettingsBackup CurrentBackup => _backup;
 
-    public SystemProxyManager()
+    public SystemProxyManager(string? backupFilePath = null)
     {
-        // Process exit hooks for clean teardown of system proxy settings
+        _backupFilePath = string.IsNullOrWhiteSpace(backupFilePath) ? DefaultBackupFilePath : backupFilePath;
+
+        // Process exit & OS shutdown hooks for clean teardown of system proxy settings
         AppDomain.CurrentDomain.ProcessExit += OnProcessExit;
         AppDomain.CurrentDomain.UnhandledException += OnUnhandledException;
+        try
+        {
+            SystemEvents.SessionEnding += OnSessionEnding;
+        }
+        catch
+        {
+            // Ignore in headless/non-interactive environments
+        }
     }
 
     /// <summary>
@@ -206,6 +235,8 @@ public sealed class SystemProxyManager : IDisposable
                 }
             }
 
+            SaveBackupToDisk(proxyServer);
+
             // 2. Set Registry values for broad Windows / browser compatibility
             try
             {
@@ -258,10 +289,11 @@ public sealed class SystemProxyManager : IDisposable
     {
         lock (_lock)
         {
-            if (!_backup.HasCaptured)
+            if (!_backup.HasCaptured && !TryLoadBackupFromDisk())
             {
                 IsProxyApplied = false;
                 ActiveProxyServer = null;
+                DeleteBackupFromDisk();
                 return;
             }
 
@@ -300,12 +332,74 @@ public sealed class SystemProxyManager : IDisposable
 
             _backup.HasCaptured = false;
             _backup.ProxiedConnections.Clear();
+            DeleteBackupFromDisk();
 
             // 3. Broadcast WinINet settings change notifications
             AnnounceSettingsChanged();
 
             IsProxyApplied = false;
             ActiveProxyServer = null;
+        }
+    }
+
+    /// <summary>
+    /// Recovers and restores Windows system proxy settings if a previous session crashed,
+    /// was killed, or left an orphaned dead loopback proxy (e.g. 127.0.0.1:port with no listener).
+    /// </summary>
+    public bool RecoverStaleProxyIfNeeded()
+    {
+        lock (_lock)
+        {
+            // 1. Check persisted backup from an unclean exit
+            var persisted = ReadPersistedState();
+            if (persisted != null && persisted.Backup.HasCaptured)
+            {
+                if (IsOwnerProcessAlive(persisted.OwnerPid))
+                    return false;
+
+                ApplyPersistedBackupToMemory(persisted.Backup);
+                ClearAndRestoreProxy();
+                DebugLog.Write($"SystemProxyManager: restored stale proxy backup from crashed session (PID {persisted.OwnerPid}).");
+                return true;
+            }
+
+            // 2. Fallback for upgrades from older versions without a backup file:
+            //    if ProxyEnable == 1 and ProxyServer points to a dead 127.0.0.1/localhost port, clear it.
+            if (IsProxyApplied)
+                return false;
+
+            try
+            {
+                using var key = Registry.CurrentUser.OpenSubKey(InternetSettingsKey, true);
+                if (key == null)
+                    return false;
+
+                var enabled = (int)(key.GetValue("ProxyEnable", 0) ?? 0);
+                var server = key.GetValue("ProxyServer") as string;
+                if (enabled != 1 || !TryParseDeadLoopbackPort(server, out int port))
+                    return false;
+
+                if (IsPortListening(port))
+                    return false;
+
+                key.SetValue("ProxyEnable", 0, RegistryValueKind.DWord);
+                key.DeleteValue("ProxyServer", false);
+
+                foreach (var conn in GetProxyConnectionNames())
+                {
+                    uint autoFlags = QueryUserAutoFlags(conn);
+                    SetPerConnectionFlags(conn, PROXY_TYPE_DIRECT | autoFlags);
+                }
+
+                AnnounceSettingsChanged();
+                DebugLog.Write($"SystemProxyManager: cleared orphaned dead loopback proxy '{server}' (no listener on port {port}).");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                DebugLog.Write($"SystemProxyManager stale proxy check warning: {ex.Message}");
+                return false;
+            }
         }
     }
 
@@ -528,7 +622,134 @@ public sealed class SystemProxyManager : IDisposable
 
     #endregion
 
+    private void SaveBackupToDisk(string appliedProxyServer)
+    {
+        try
+        {
+            var dir = Path.GetDirectoryName(_backupFilePath);
+            if (!string.IsNullOrEmpty(dir))
+                Directory.CreateDirectory(dir);
+
+            var state = new PersistedProxyState
+            {
+                OwnerPid = Environment.ProcessId,
+                AppliedProxyServer = appliedProxyServer,
+                AppliedAtUtc = DateTime.UtcNow,
+                Backup = _backup
+            };
+
+            var json = JsonSerializer.Serialize(state);
+            var tmpPath = _backupFilePath + ".tmp";
+            File.WriteAllText(tmpPath, json);
+            File.Move(tmpPath, _backupFilePath, overwrite: true);
+        }
+        catch (Exception ex)
+        {
+            DebugLog.Write($"SystemProxyManager backup write warning: {ex.Message}");
+        }
+    }
+
+    private PersistedProxyState? ReadPersistedState()
+    {
+        try
+        {
+            if (!File.Exists(_backupFilePath))
+                return null;
+
+            var json = File.ReadAllText(_backupFilePath);
+            return JsonSerializer.Deserialize<PersistedProxyState>(json);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private bool TryLoadBackupFromDisk()
+    {
+        var state = ReadPersistedState();
+        if (state == null || !state.Backup.HasCaptured)
+            return false;
+
+        ApplyPersistedBackupToMemory(state.Backup);
+        return true;
+    }
+
+    private void ApplyPersistedBackupToMemory(ProxySettingsBackup source)
+    {
+        _backup.ProxyEnable = source.ProxyEnable;
+        _backup.ProxyServer = source.ProxyServer;
+        _backup.AutoConfigUrl = source.AutoConfigUrl;
+        _backup.ProxyOverride = source.ProxyOverride;
+        _backup.HasCaptured = true;
+        _backup.ProxiedConnections.Clear();
+        foreach (var kvp in source.ProxiedConnections)
+            _backup.ProxiedConnections[kvp.Key] = kvp.Value;
+    }
+
+    private void DeleteBackupFromDisk()
+    {
+        try
+        {
+            if (File.Exists(_backupFilePath))
+                File.Delete(_backupFilePath);
+        }
+        catch { }
+    }
+
+    private static bool IsOwnerProcessAlive(int pid)
+    {
+        if (pid <= 0 || pid == Environment.ProcessId)
+            return false;
+
+        try
+        {
+            using var proc = Process.GetProcessById(pid);
+            return !proc.HasExited && proc.ProcessName.Contains("VpnScanner", StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool TryParseDeadLoopbackPort(string? proxyServer, out int port)
+    {
+        port = 0;
+        if (string.IsNullOrWhiteSpace(proxyServer))
+            return false;
+
+        var match = Regex.Match(proxyServer.Trim(), @"^(?:https?://|socks=)?(?:127\.0\.0\.1|localhost):(\d{1,5})$", RegexOptions.IgnoreCase);
+        if (!match.Success)
+            return false;
+
+        return int.TryParse(match.Groups[1].Value, out port) && port is >= 1 and <= 65535;
+    }
+
+    private static bool IsPortListening(int port)
+    {
+        try
+        {
+            return IPGlobalProperties.GetIPGlobalProperties()
+                .GetActiveTcpListeners()
+                .Any(ep => ep.Port == port);
+        }
+        catch
+        {
+            return true; // Fail safe: assume listening if we cannot query
+        }
+    }
+
     private void OnProcessExit(object? sender, EventArgs e)
+    {
+        try
+        {
+            ClearAndRestoreProxy();
+        }
+        catch { }
+    }
+
+    private void OnSessionEnding(object sender, SessionEndingEventArgs e)
     {
         try
         {
@@ -553,6 +774,11 @@ public sealed class SystemProxyManager : IDisposable
 
         AppDomain.CurrentDomain.ProcessExit -= OnProcessExit;
         AppDomain.CurrentDomain.UnhandledException -= OnUnhandledException;
+        try
+        {
+            SystemEvents.SessionEnding -= OnSessionEnding;
+        }
+        catch { }
 
         try
         {

@@ -1,5 +1,5 @@
 #define MyAppName "VPN Scanner"
-#define MyAppVersion "2.1.5"
+#define MyAppVersion "2.1.6"
 #define MyAppPublisher "VPN Scanner"
 #define MyAppExeName "VpnScanner.exe"
 

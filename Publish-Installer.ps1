@@ -24,7 +24,7 @@ if ($iscc) {
     Write-Host "Building Windows Installer with Inno Setup..." -ForegroundColor Green
     & $iscc (Join-Path $root "installer\VPN Scanner.iss")
 } else {
-    $zipOut = Join-Path $root "publish\VpnScanner-2.1.5-$Runtime-portable.zip"
+    $zipOut = Join-Path $root "publish\VpnScanner-2.1.6-$Runtime-portable.zip"
     if (Test-Path $zipOut) { Remove-Item $zipOut -Force }
     Compress-Archive -Path "$pubDir\*" -DestinationPath $zipOut
     Write-Host "Inno Setup (ISCC.exe) not found. Created portable ZIP: $zipOut" -ForegroundColor Yellow

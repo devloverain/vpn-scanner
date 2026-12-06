@@ -1,5 +1,7 @@
 using System;
+using System.IO;
 using Microsoft.Win32;
+using VpnScanner.Core;
 using VpnScanner.Tests.E2E.Contracts;
 using VpnScanner.Tests.E2E.TestFramework;
 
@@ -93,5 +95,74 @@ public sealed class Test_F5_SystemProxy
         // Must execute cleanly without unhandled Win32 exceptions
         WindowsSystemProxyManager.AnnounceSettingsChanged();
         Assert.True(true, "WinINet change announcement executed without error.");
+    }
+
+    [E2ETest("T1_F5_06", 1, "F5", "Recover stale proxy from persisted backup after simulated crash", "BUGFIX §ProxyRecovery")]
+    public void Test_RecoverStaleProxyFromPersistedBackup()
+    {
+        var tempBackup = Path.Combine(Path.GetTempPath(), $"vpnscanner-proxy-test-{Guid.NewGuid():N}.json");
+        var baseline = new SystemProxyManager(tempBackup).CaptureCurrentSettings();
+
+        try
+        {
+            var crashedSession = new SystemProxyManager(tempBackup);
+            crashedSession.ApplyProxy("127.0.0.1:45678");
+            Assert.True(File.Exists(tempBackup), "Backup file must be persisted on disk while proxy is active.");
+
+            var recoveredSession = new SystemProxyManager(tempBackup);
+            var recovered = recoveredSession.RecoverStaleProxyIfNeeded();
+            Assert.True(recovered, "Startup recovery should restore stale proxy from persisted backup.");
+            Assert.False(File.Exists(tempBackup), "Persisted backup file should be deleted after recovery.");
+
+            using var key = Registry.CurrentUser.OpenSubKey(InternetSettingsKey, false);
+            Assert.NotNull(key);
+            Assert.Equal(baseline.ProxyEnable, (int)(key!.GetValue("ProxyEnable", 0) ?? 0));
+            Assert.Equal(baseline.ProxyServer, key.GetValue("ProxyServer") as string);
+        }
+        finally
+        {
+            if (File.Exists(tempBackup)) File.Delete(tempBackup);
+            new SystemProxyManager(tempBackup).ClearAndRestoreProxy();
+        }
+    }
+
+    [E2ETest("T1_F5_07", 1, "F5", "Recover orphaned dead loopback proxy when no backup file exists", "BUGFIX §ProxyRecovery")]
+    public void Test_RecoverOrphanedDeadLoopbackProxyWithoutBackupFile()
+    {
+        var tempBackup = Path.Combine(Path.GetTempPath(), $"vpnscanner-proxy-nobackup-{Guid.NewGuid():N}.json");
+        var mgr = new SystemProxyManager(tempBackup);
+        var original = mgr.CaptureCurrentSettings();
+
+        try
+        {
+            using (var key = Registry.CurrentUser.OpenSubKey(InternetSettingsKey, true))
+            {
+                Assert.NotNull(key);
+                key!.SetValue("ProxyEnable", 1, RegistryValueKind.DWord);
+                key.SetValue("ProxyServer", "127.0.0.1:45679", RegistryValueKind.String);
+            }
+
+            var recovered = mgr.RecoverStaleProxyIfNeeded();
+            Assert.True(recovered, "Startup recovery should clear orphaned dead loopback proxy.");
+
+            using (var key = Registry.CurrentUser.OpenSubKey(InternetSettingsKey, false))
+            {
+                Assert.NotNull(key);
+                Assert.Equal(0, (int)(key!.GetValue("ProxyEnable", 0) ?? 0));
+            }
+        }
+        finally
+        {
+            using var restoreKey = Registry.CurrentUser.OpenSubKey(InternetSettingsKey, true);
+            if (restoreKey != null)
+            {
+                restoreKey.SetValue("ProxyEnable", original.ProxyEnable, RegistryValueKind.DWord);
+                if (original.ProxyServer != null)
+                    restoreKey.SetValue("ProxyServer", original.ProxyServer, RegistryValueKind.String);
+                else
+                    restoreKey.DeleteValue("ProxyServer", false);
+            }
+            SystemProxyManager.AnnounceSettingsChanged();
+        }
     }
 }

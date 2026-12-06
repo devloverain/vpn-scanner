@@ -35,6 +35,26 @@ public partial class App : Application
         };
 
         base.OnStartup(e);
+
+        try
+        {
+            if (SystemProxyManager.Instance.RecoverStaleProxyIfNeeded())
+            {
+                DebugLog.Write("Recovered stale Windows system proxy from an unclean previous exit.");
+            }
+        }
+        catch (Exception ex)
+        {
+            DebugLog.WriteException("Startup proxy recovery check failed", ex);
+        }
+
+        SessionEnding += (_, _) =>
+        {
+            DebugLog.Write("Windows session ending: cleaning up routing and system proxy.");
+            try { CoreBridge.Instance.Dispose(); } catch { }
+            try { SystemProxyManager.Instance.ClearAndRestoreProxy(); } catch { }
+        };
+
         try
         {
             DebugLog.Write("Creating splash window.");
@@ -49,6 +69,13 @@ public partial class App : Application
                 $"VPN Scanner could not start. Log file:\n{DebugLog.LogPath}\n\n{ex.Message}");
             Shutdown(-1);
         }
+    }
+
+    protected override void OnExit(ExitEventArgs e)
+    {
+        try { CoreBridge.Instance.Dispose(); } catch { }
+        try { SystemProxyManager.Instance.ClearAndRestoreProxy(); } catch { }
+        base.OnExit(e);
     }
 
     private static void ShowThemedError(string title, string message)
