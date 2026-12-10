@@ -1,5 +1,5 @@
 #define MyAppName "VPN Scanner"
-#define MyAppVersion "2.1.6"
+#define MyAppVersion "2.1.8"
 #define MyAppPublisher "VPN Scanner"
 #define MyAppExeName "VpnScanner.exe"
 
@@ -10,6 +10,8 @@ AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher={#MyAppPublisher}
 DefaultDirName={autopf}\{#MyAppName}
+UsePreviousAppDir=yes
+CloseApplications=yes
 DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
 SetupIconFile=..\VPN Scanner\Assets\app_icon.ico

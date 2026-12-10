@@ -59,7 +59,7 @@ public sealed class RoutingSessionInfo
 /// Bridge and Process Coordinator between VpnScanner and NetCore.
 /// Supports NetCore Remote REST API (http://127.0.0.1:9095) for zero-copy config transfer,
 /// TUN mode activation, Windows System Proxy management, and clean teardown.
-/// Also provides fallback to local standalone proxy core when NetCore is not running.
+/// The scanner uses its own local routing processes for Connect.
 /// </summary>
 public sealed class CoreBridge : IDisposable
 {
@@ -75,6 +75,7 @@ public sealed class CoreBridge : IDisposable
     private readonly HttpClient _httpClient;
     private readonly bool _ownsHttpClient;
     private readonly object _lock = new();
+    private readonly SemaphoreSlim _routingGate = new(1);
 
     private XrayBatchRunner? _localProxy;
     private TunRunner? _localTun;
@@ -381,13 +382,27 @@ public sealed class CoreBridge : IDisposable
 
     /// <summary>
     /// High-level Unified Routing Orchestrator: routes network traffic through the selected node.
-    /// Executes zero-copy transfer to NetCore REST API if running, or falls back to local proxy core + WinINet proxy.
+    /// Starts a local proxy core and configures the selected Windows routing mode.
     /// </summary>
     public async Task<RoutingSessionInfo> RouteNodeAsync(
         ProxyNode node,
         bool enableTun,
         bool enableSystemProxy,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? xrayPath = null)
+    {
+        await _routingGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (IsRoutingActive) return CurrentSession;
+            return await StartRoutingAsync(node, enableTun, enableSystemProxy,
+                xrayPath ?? ScannerSettings.BundledXrayPath, ct).ConfigureAwait(false);
+        }
+        finally { _routingGate.Release(); }
+    }
+
+    private async Task<RoutingSessionInfo> StartRoutingAsync(
+        ProxyNode node, bool enableTun, bool enableSystemProxy, string xrayPath, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(node);
 
@@ -427,7 +442,7 @@ public sealed class CoreBridge : IDisposable
                     ?? addresses.FirstOrDefault()
                     ?? throw new InvalidOperationException("Could not resolve the selected server.");
                 StopLocalProxyCore();
-                _localProxy = await XrayBatchRunner.StartAsync(ScannerSettings.BundledXrayPath,
+                _localProxy = await XrayBatchRunner.StartAsync(xrayPath,
                     [new ScanResult(node)], 6000, ct, resolvedServer: serverAddress).ConfigureAwait(false);
                 var socksPort = _localProxy.Routes[0].LocalPort;
                 using (var handler = new HttpClientHandler { Proxy = new WebProxy($"socks5://127.0.0.1:{socksPort}") })
@@ -481,125 +496,113 @@ public sealed class CoreBridge : IDisposable
             }
         }
 
-        // 1. Check if NetCore REST API is running
-        bool isNetCoreAlive = await IsBridgeApiAvailableAsync(ct).ConfigureAwait(false);
-
-        if (isNetCoreAlive)
+        var stage = "Starting the local Xray proxy";
+        try
         {
-            // Zero-copy transfer to NetCore via REST API
-            var importRes = await ImportProfilesAsync(new[] { node.RawUri }, ct).ConfigureAwait(false);
-            if (!importRes.Success || importRes.Ids.Count == 0)
-            {
-                lock (_lock)
-                {
-                    CurrentSession = new RoutingSessionInfo
-                    {
-                        State = RoutingState.Error,
-                        Node = node,
-                        StatusDescription = $"NetCore import failed: {importRes.Error}"
-                    };
-                    return CurrentSession;
-                }
-            }
+            StopLocalProxyCore();
+            var proxy = await XrayBatchRunner.StartAsync(xrayPath,
+                [new ScanResult(node)], 6000, ct, httpProxy: true).ConfigureAwait(false);
+            _localProxy = proxy;
+            int port = proxy.Routes[0].LocalPort;
 
-            int profileId = importRes.Ids[0];
+            stage = "Testing the selected route before changing Windows settings";
+            await VerifyProxyHttpsAsync(new WebProxy(new Uri($"http://127.0.0.1:{port}")), ct).ConfigureAwait(false);
 
-            // Set modes in NetCore
-            await SetModesAsync(enableTun, enableSystemProxy, ct).ConfigureAwait(false);
-
-            // Connect profile in NetCore
-            var connRes = await ConnectProfileAsync(profileId, ct).ConfigureAwait(false);
-            if (!connRes.Success)
-            {
-                lock (_lock)
-                {
-                    CurrentSession = new RoutingSessionInfo
-                    {
-                        State = RoutingState.Error,
-                        Node = node,
-                        StatusDescription = $"NetCore connection failed: {connRes.Error}"
-                    };
-                    return CurrentSession;
-                }
-            }
-
-            // If system proxy enabled, synchronize WinINet settings
-            if (enableSystemProxy)
-            {
-                SystemProxyManager.Instance.ApplyProxy("127.0.0.1:2080");
-            }
+            stage = "Applying and checking the Windows proxy";
+            SystemProxyManager.Instance.ApplyProxy("127.0.0.1", port);
+            var windowsProxy = WindowsProxyReadback.RequireManualProxy(port);
+            stage = "Testing HTTPS through the configured Windows proxy";
+            await VerifyProxyHttpsAsync(windowsProxy, ct).ConfigureAwait(false);
+            _ = WindowsProxyReadback.RequireManualProxy(port);
+            if (!proxy.IsRunning) throw new InvalidOperationException("Xray stopped during startup.");
 
             lock (_lock)
             {
                 CurrentSession = new RoutingSessionInfo
                 {
-                    State = RoutingState.Active,
-                    Node = node,
-                    TunEnabled = enableTun,
-                    SystemProxyEnabled = enableSystemProxy,
-                    ProfileId = profileId,
-                    UsingBridgeApi = true,
-                    LocalProxyEndpoint = "127.0.0.1:2080",
-                    StatusDescription = $"Active (NetCore) - {node.Remark} [{(enableTun ? "TUN" : "")}{(enableTun && enableSystemProxy ? " + " : "")}{(enableSystemProxy ? "Proxy" : "")}]"
+                    State = RoutingState.Active, Node = node, SystemProxyEnabled = true,
+                    LocalProxyEndpoint = $"127.0.0.1:{port}",
+                    StatusDescription = "Windows proxy and HTTPS access verified"
                 };
-                return CurrentSession;
             }
+            DebugLog.Write($"Windows proxy and HTTPS access verified at 127.0.0.1:{port}.");
+            _ = WatchLocalProxyAsync(proxy);
+            return CurrentSession;
         }
-        else
+        catch (Exception ex)
         {
-            // Fallback: NetCore REST API not active. Start local proxy core via Xray.
+            DebugLog.WriteException(stage, ex);
+            var description = $"{stage}: {ex.Message}";
+            try { SystemProxyManager.Instance.ClearAndRestoreProxy(); }
+            catch (Exception restoreError)
+            {
+                DebugLog.WriteException("Restoring Windows proxy after connection failure", restoreError);
+                description += $" Previous proxy settings could not be restored: {restoreError.Message}";
+            }
+            StopLocalProxyCore();
+            return CurrentSession = new RoutingSessionInfo { State = RoutingState.Error, Node = node, StatusDescription = description };
+        }
+    }
+
+    private static async Task VerifyProxyHttpsAsync(IWebProxy proxy, CancellationToken token)
+    {
+        using var handler = new HttpClientHandler { UseProxy = true, Proxy = proxy, AllowAutoRedirect = false };
+        using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(7) };
+        using var attempts = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var pending = new[] { new ScannerSettings().LatencyUrl, "https://www.cloudflare.com/cdn-cgi/trace" }
+            .Select(url => CheckAsync(url)).ToList();
+        while (pending.Count > 0)
+        {
+            var completed = await Task.WhenAny(pending).ConfigureAwait(false);
+            if (await completed.ConfigureAwait(false))
+            {
+                await attempts.CancelAsync().ConfigureAwait(false);
+                return;
+            }
+            pending.Remove(completed);
+        }
+        token.ThrowIfCancellationRequested();
+        throw new InvalidOperationException("Neither HTTPS check succeeded. Try another server or check your internet connection.");
+
+        async Task<bool> CheckAsync(string url)
+        {
             try
             {
-                DebugLog.Write($"RouteNodeAsync(Proxy): starting local Xray for {node.Protocol} {node.Address}:{node.Port} ({node.Remark})");
-                StopLocalProxyCore();
-                _localProxy = await XrayBatchRunner.StartAsync(ScannerSettings.BundledXrayPath,
-                    [new ScanResult(node)], 6000, ct, httpProxy: true).ConfigureAwait(false);
-                int localPort = _localProxy.Routes[0].LocalPort;
-                DebugLog.Write($"RouteNodeAsync(Proxy): Xray listening on 127.0.0.1:{localPort}, verifying connectivity...");
-                using var handler = new HttpClientHandler { Proxy = new System.Net.WebProxy("127.0.0.1", localPort) };
-                using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(6) };
-                using var response = await client.GetAsync(new ScannerSettings().LatencyUrl, ct).ConfigureAwait(false);
-                if (response.StatusCode != System.Net.HttpStatusCode.NoContent)
-                    throw new InvalidOperationException($"The proxy returned HTTP {(int)response.StatusCode} instead of 204.");
-
-                if (enableSystemProxy)
-                {
-                    SystemProxyManager.Instance.ApplyProxy("127.0.0.1", localPort);
-                    DebugLog.Write($"RouteNodeAsync(Proxy): Windows System Proxy applied -> 127.0.0.1:{localPort}");
-                }
-
-                lock (_lock)
-                {
-                    CurrentSession = new RoutingSessionInfo
-                    {
-                        State = RoutingState.Active,
-                        Node = node,
-                        TunEnabled = false, // TUN requires elevated Wintun daemon or NetCore Core
-                        SystemProxyEnabled = enableSystemProxy,
-                        ProfileId = 0,
-                        UsingBridgeApi = false,
-                        LocalProxyEndpoint = $"127.0.0.1:{localPort}",
-                        StatusDescription = $"Active (Local Proxy) - {node.Remark} [Proxy: {(enableSystemProxy ? "ON" : "OFF")}]"
-                    };
-                    return CurrentSession;
-                }
+                using var response = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, attempts.Token).ConfigureAwait(false);
+                if (!response.IsSuccessStatusCode)
+                    DebugLog.Write($"Proxy HTTPS check at {new Uri(url).Host}: HTTP {(int)response.StatusCode}.");
+                return response.IsSuccessStatusCode;
             }
-            catch (Exception ex)
+            catch (HttpRequestException ex)
             {
-                DebugLog.WriteException("RouteNodeAsync(Proxy) failed", ex);
-                StopLocalProxyCore();
-                if (SystemProxyManager.Instance.ActiveProxyServer != null) SystemProxyManager.Instance.ClearAndRestoreProxy();
-                lock (_lock)
-                {
-                    CurrentSession = new RoutingSessionInfo
-                    {
-                        State = RoutingState.Error,
-                        Node = node,
-                        StatusDescription = $"Failed to start routing: {ex.Message}"
-                    };
-                    return CurrentSession;
-                }
+                DebugLog.Write($"Proxy HTTPS check at {new Uri(url).Host}: {ex.HttpRequestError}.");
+                return false;
             }
+            catch (OperationCanceledException)
+            {
+                if (!attempts.IsCancellationRequested) DebugLog.Write($"Proxy HTTPS check at {new Uri(url).Host}: timed out.");
+                return false;
+            }
+        }
+    }
+
+    private async Task WatchLocalProxyAsync(XrayBatchRunner proxy)
+    {
+        while (true)
+        {
+            await Task.Delay(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            await _routingGate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                if (!ReferenceEquals(_localProxy, proxy) || !IsRoutingActive) return;
+                if (proxy.IsRunning) continue;
+                var restored = await StopRoutingCoreAsync(default).ConfigureAwait(false);
+                RoutingFaulted?.Invoke(restored
+                    ? "The proxy engine stopped. The previous Windows proxy settings were restored."
+                    : CurrentSession.StatusDescription);
+                return;
+            }
+            finally { _routingGate.Release(); }
         }
     }
 
@@ -623,6 +626,13 @@ public sealed class CoreBridge : IDisposable
     /// Stops active routing, releases proxy settings, terminates spawned cores, and restores clean network state.
     /// </summary>
     public async Task<bool> StopRoutingAsync(CancellationToken ct = default)
+    {
+        await _routingGate.WaitAsync(ct).ConfigureAwait(false);
+        try { return await StopRoutingCoreAsync(ct).ConfigureAwait(false); }
+        finally { _routingGate.Release(); }
+    }
+
+    private async Task<bool> StopRoutingCoreAsync(CancellationToken ct)
     {
         var wasBridge = CurrentSession.UsingBridgeApi;
         lock (_lock)
@@ -663,6 +673,10 @@ public sealed class CoreBridge : IDisposable
         }
         catch (Exception ex)
         {
+            DebugLog.WriteException("Stopping routing", ex);
+            var tun = Interlocked.Exchange(ref _localTun, null);
+            if (tun != null) await tun.DisposeAsync().ConfigureAwait(false);
+            StopLocalProxyCore();
             lock (_lock)
             {
                 CurrentSession = new RoutingSessionInfo
@@ -677,14 +691,11 @@ public sealed class CoreBridge : IDisposable
 
     private void StopRoutingSync()
     {
-        try
-        {
-            SystemProxyManager.Instance.ClearAndRestoreProxy();
-            var tun = Interlocked.Exchange(ref _localTun, null);
-            tun?.DisposeAsync().AsTask().GetAwaiter().GetResult();
-            StopLocalProxyCore();
-        }
-        catch { }
+        try { SystemProxyManager.Instance.ClearAndRestoreProxy(); }
+        catch (Exception ex) { DebugLog.WriteException("Restoring the Windows proxy during shutdown", ex); }
+        var tun = Interlocked.Exchange(ref _localTun, null);
+        try { tun?.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
+        finally { StopLocalProxyCore(); }
     }
 
     private void StopLocalProxyCore()

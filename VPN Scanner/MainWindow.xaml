@@ -622,11 +622,20 @@
         <!-- Persistent connection status footer -->
         <Border Grid.Row="2" Grid.ColumnSpan="2" Background="{StaticResource SidebarBrush}" BorderBrush="{StaticResource BorderSoftBrush}" BorderThickness="0,1,0,0" Padding="16,0">
             <Grid>
-                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                    <Ellipse x:Name="BottomStatusDot" Width="7" Height="7" Fill="{StaticResource AccentBrush}" Margin="0,0,9,0"/>
-                    <TextBlock x:Name="BottomStatusText" Text="Proxy mode ready — connect to any verified node." FontSize="10.5" Foreground="{StaticResource TextMutedBrush}" VerticalAlignment="Center"/>
-                </StackPanel>
-                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <Grid Grid.Column="0" VerticalAlignment="Center" Margin="0,0,12,0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <Ellipse x:Name="BottomStatusDot" Grid.Column="0" Width="7" Height="7" Fill="{StaticResource AccentBrush}" Margin="0,0,9,0" VerticalAlignment="Center"/>
+                    <TextBlock x:Name="BottomStatusText" Grid.Column="1" Text="Proxy mode ready — connect to any verified node." FontSize="10.5" Foreground="{StaticResource TextMutedBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                </Grid>
+                <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                    <Button x:Name="CopyErrorButton" Style="{StaticResource SecondaryButtonStyle}" Content="Copy error" Visibility="Collapsed" Click="CopyConnectionError_Click" Padding="10,3" FontSize="10" Margin="0,0,10,0"/>
                     <TextBlock Text="SYSTEM PROXY" FontSize="9" Foreground="{StaticResource TextDimBrush}" VerticalAlignment="Center" Margin="0,0,12,0"/>
                 </StackPanel>
             </Grid>

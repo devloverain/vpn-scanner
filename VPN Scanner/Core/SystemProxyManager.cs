@@ -1,9 +1,8 @@
 ﻿using System.Diagnostics;
+using System.ComponentModel;
 using System.IO;
-using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using Microsoft.Win32;
 
 namespace VpnScanner.Core;
@@ -15,8 +14,11 @@ public sealed class ProxySettingsBackup
     public string? AutoConfigUrl { get; set; }
     public string? ProxyOverride { get; set; }
     public bool HasCaptured { get; set; }
-    public Dictionary<string, uint> ProxiedConnections { get; } = new(StringComparer.OrdinalIgnoreCase);
+    public Dictionary<string, uint> ProxiedConnections { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public Dictionary<string, ConnectionProxyDetails> ConnectionDetails { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 }
+
+public sealed record ConnectionProxyDetails(string? Server, string? Bypass, string? AutoConfigUrl);
 
 /// <summary>
 /// Windows System Proxy manager replicating NetCore's WinINet &amp; RAS logic (SystemProxy.cpp).
@@ -26,6 +28,7 @@ public sealed class ProxySettingsBackup
 public sealed class SystemProxyManager : IDisposable
 {
     private const string InternetSettingsKey = @"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+    internal const string LocalProxyBypass = "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;<local>";
 
     // WinINet Option constants
     private const int INTERNET_OPTION_PER_CONNECTION_OPTION = 75;
@@ -43,8 +46,6 @@ public sealed class SystemProxyManager : IDisposable
     // Proxy type flags
     private const uint PROXY_TYPE_DIRECT = 0x00000001;
     private const uint PROXY_TYPE_PROXY = 0x00000002;
-    private const uint PROXY_TYPE_AUTO_PROXY_URL = 0x00000004;
-    private const uint PROXY_TYPE_AUTO_DETECT = 0x00000008;
 
     // Error codes
     private const int ERROR_SUCCESS = 0;
@@ -62,18 +63,26 @@ public sealed class SystemProxyManager : IDisposable
         public IntPtr pOptions;
     }
 
-    [StructLayout(LayoutKind.Explicit, CharSet = CharSet.Unicode)]
-    private struct INTERNET_PER_CONN_OPTIONW
+    [StructLayout(LayoutKind.Explicit)]
+    private struct OptionValue
     {
         [FieldOffset(0)]
-        public int dwOption;
-
-        [FieldOffset(8)]
         public uint dwValue;
-
-        [FieldOffset(8)]
+        [FieldOffset(0)]
         public IntPtr pszValue;
+        [FieldOffset(4)]
+        private uint _fileTimeHigh;
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct INTERNET_PER_CONN_OPTIONW
+    {
+        public int dwOption;
+        public OptionValue Value;
+    }
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GlobalFree(IntPtr pointer);
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct RASENTRYNAMEW
@@ -121,6 +130,7 @@ public sealed class SystemProxyManager : IDisposable
     private readonly object _lock = new();
     private readonly ProxySettingsBackup _backup = new();
     private readonly string _backupFilePath;
+    private FileStream? _settingsLease;
     private bool _isDisposed;
 
     public bool IsProxyApplied { get; private set; }
@@ -173,7 +183,14 @@ public sealed class SystemProxyManager : IDisposable
             var connections = GetProxyConnectionNames();
             foreach (var conn in connections)
             {
-                result.ProxiedConnections[conn] = QueryUserAutoFlags(conn);
+                if (QueryConnectionFlags(conn) is uint flags &&
+                    TryQueryConnectionString(conn, INTERNET_PER_CONN_PROXY_SERVER, out var server) &&
+                    TryQueryConnectionString(conn, INTERNET_PER_CONN_PROXY_BYPASS, out var bypass) &&
+                    TryQueryConnectionString(conn, INTERNET_PER_CONN_AUTOCONFIG_URL, out var autoConfigUrl))
+                {
+                    result.ProxiedConnections[conn] = flags;
+                    result.ConnectionDetails[conn] = new(server, bypass, autoConfigUrl);
+                }
             }
 
             return result;
@@ -220,50 +237,40 @@ public sealed class SystemProxyManager : IDisposable
         lock (_lock)
         {
             // 1. In-memory backup: capture original user settings if not yet captured
-            if (!_backup.HasCaptured)
+            if (_backup.HasCaptured)
+                throw new InvalidOperationException("An earlier Windows proxy session still needs to be restored.");
+
             {
-                var cur = CaptureCurrentSettings();
-                _backup.ProxyEnable = cur.ProxyEnable;
-                _backup.ProxyServer = cur.ProxyServer;
-                _backup.AutoConfigUrl = cur.AutoConfigUrl;
-                _backup.ProxyOverride = cur.ProxyOverride;
-                _backup.HasCaptured = true;
-
-                foreach (var kvp in cur.ProxiedConnections)
+                AcquireSettingsLease();
+                try
                 {
-                    _backup.ProxiedConnections[kvp.Key] = kvp.Value;
+                    if (File.Exists(_backupFilePath))
+                        throw new InvalidOperationException("An earlier VPN Scanner proxy session needs to be restored. Close VPN Scanner and open it again.");
+                    var current = CaptureCurrentSettings();
+                    if (!current.HasCaptured || !current.ProxiedConnections.ContainsKey(string.Empty))
+                        throw new InvalidOperationException("Could not back up the existing Windows proxy settings.");
+                    SaveBackupToDisk(proxyServer, current);
+                    ApplyPersistedBackupToMemory(current);
                 }
+                catch { ReleaseSettingsLease(); throw; }
             }
-
-            SaveBackupToDisk(proxyServer);
 
             // 2. Set Registry values for broad Windows / browser compatibility
-            try
+            using (var key = Registry.CurrentUser.OpenSubKey(InternetSettingsKey, true)
+                ?? throw new InvalidOperationException("Windows proxy settings are unavailable."))
             {
-                using var key = Registry.CurrentUser.OpenSubKey(InternetSettingsKey, true);
-                if (key != null)
-                {
-                    key.SetValue("ProxyEnable", 1, RegistryValueKind.DWord);
-                    key.SetValue("ProxyServer", proxyServer, RegistryValueKind.String);
-                    key.SetValue("ProxyOverride", "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;<local>", RegistryValueKind.String);
-                    key.DeleteValue("AutoConfigURL", false);
-                }
-            }
-            catch (Exception ex)
-            {
-                DebugLog.Write($"SystemProxyManager Registry write warning: {ex.Message}");
+                key.SetValue("ProxyEnable", 1, RegistryValueKind.DWord);
+                key.SetValue("ProxyServer", proxyServer, RegistryValueKind.String);
+                key.SetValue("ProxyOverride", LocalProxyBypass, RegistryValueKind.String);
+                key.DeleteValue("AutoConfigURL", false);
             }
 
             // 3. Set WinINet per-connection options for LAN and all active RAS connections
-            var connections = GetProxyConnectionNames();
-            foreach (var conn in connections)
+            foreach (var conn in _backup.ProxiedConnections.Keys)
             {
-                if (!_backup.ProxiedConnections.ContainsKey(conn))
-                {
-                    _backup.ProxiedConnections[conn] = QueryUserAutoFlags(conn);
-                }
-
-                SetPerConnectionProxy(conn, proxyServer);
+                try { SetPerConnectionProxy(conn, new(proxyServer, LocalProxyBypass, null), PROXY_TYPE_DIRECT | PROXY_TYPE_PROXY); }
+                catch (Win32Exception ex) when (conn.Length != 0)
+                { DebugLog.Write($"Windows rejected the proxy for a saved dial-up/VPN connection (Win32 {ex.NativeErrorCode})."); }
             }
 
             // 4. Broadcast settings changed notifications
@@ -275,7 +282,7 @@ public sealed class SystemProxyManager : IDisposable
     }
 
     /// <summary>
-    /// Clears active proxy and restores original user settings with 100% fidelity.
+    /// Clears the active proxy and restores the saved user settings.
     /// </summary>
     public void ClearProxy()
     {
@@ -283,24 +290,35 @@ public sealed class SystemProxyManager : IDisposable
     }
 
     /// <summary>
-    /// Clears active proxy and restores original user settings with 100% fidelity.
+    /// Clears the active proxy and restores the saved user settings.
     /// </summary>
     public void ClearAndRestoreProxy()
     {
         lock (_lock)
         {
-            if (!_backup.HasCaptured && !TryLoadBackupFromDisk())
+            if (!_backup.HasCaptured) return;
+
+            Exception? restoreError = null;
+            foreach (var (connection, flags) in _backup.ProxiedConnections)
             {
-                IsProxyApplied = false;
-                ActiveProxyServer = null;
-                DeleteBackupFromDisk();
-                return;
+                try
+                {
+                    if (_backup.ConnectionDetails.TryGetValue(connection, out var details))
+                        SetPerConnectionProxy(connection, details, flags);
+                    else if (connection.Length == 0)
+                        SetPerConnectionProxy(connection, new(_backup.ProxyServer, _backup.ProxyOverride, _backup.AutoConfigUrl),
+                            PROXY_TYPE_DIRECT | flags | (_backup.ProxyEnable == 1 ? PROXY_TYPE_PROXY : 0));
+                    else if (!SetPerConnectionFlags(connection, PROXY_TYPE_DIRECT | flags))
+                        throw new InvalidOperationException("Windows could not restore a saved dial-up/VPN connection.");
+                }
+                catch (Exception ex) { restoreError ??= ex; }
             }
 
             // 1. Restore Windows Registry values
             try
             {
-                using var restoreKey = Registry.CurrentUser.OpenSubKey(InternetSettingsKey, true);
+                using var restoreKey = Registry.CurrentUser.OpenSubKey(InternetSettingsKey, true)
+                    ?? throw new InvalidOperationException("Windows proxy settings are unavailable.");
                 if (restoreKey != null)
                 {
                     restoreKey.SetValue("ProxyEnable", _backup.ProxyEnable, RegistryValueKind.DWord);
@@ -321,86 +339,58 @@ public sealed class SystemProxyManager : IDisposable
                         restoreKey.DeleteValue("ProxyOverride", false);
                 }
             }
-            catch { }
-
-            // 2. Restore WinINet per-connection settings
-            foreach (var kvp in _backup.ProxiedConnections)
-            {
-                uint restoreFlags = PROXY_TYPE_DIRECT | kvp.Value;
-                SetPerConnectionFlags(kvp.Key, restoreFlags);
-            }
-
-            _backup.HasCaptured = false;
-            _backup.ProxiedConnections.Clear();
-            DeleteBackupFromDisk();
+            catch (Exception ex) { restoreError ??= ex; }
 
             // 3. Broadcast WinINet settings change notifications
             AnnounceSettingsChanged();
 
             IsProxyApplied = false;
             ActiveProxyServer = null;
+            if (restoreError != null) throw restoreError;
+
+            File.Delete(_backupFilePath);
+            _backup.HasCaptured = false;
+            _backup.ProxiedConnections.Clear();
+            _backup.ConnectionDetails.Clear();
+            ReleaseSettingsLease();
         }
     }
 
     /// <summary>
-    /// Recovers and restores Windows system proxy settings if a previous session crashed,
-    /// was killed, or left an orphaned dead loopback proxy (e.g. 127.0.0.1:port with no listener).
+    /// Restores the saved Windows proxy settings from an interrupted VPN Scanner session.
     /// </summary>
     public bool RecoverStaleProxyIfNeeded()
     {
         lock (_lock)
         {
-            // 1. Check persisted backup from an unclean exit
-            var persisted = ReadPersistedState();
-            if (persisted != null && persisted.Backup.HasCaptured)
-            {
-                if (IsOwnerProcessAlive(persisted.OwnerPid))
-                    return false;
-
-                ApplyPersistedBackupToMemory(persisted.Backup);
-                ClearAndRestoreProxy();
-                DebugLog.Write($"SystemProxyManager: restored stale proxy backup from crashed session (PID {persisted.OwnerPid}).");
-                return true;
-            }
-
-            // 2. Fallback for upgrades from older versions without a backup file:
-            //    if ProxyEnable == 1 and ProxyServer points to a dead 127.0.0.1/localhost port, clear it.
-            if (IsProxyApplied)
-                return false;
+            if (!File.Exists(_backupFilePath) || _settingsLease != null) return false;
+            try { AcquireSettingsLease(); }
+            catch (InvalidOperationException) { return false; }
 
             try
             {
-                using var key = Registry.CurrentUser.OpenSubKey(InternetSettingsKey, true);
-                if (key == null)
-                    return false;
-
-                var enabled = (int)(key.GetValue("ProxyEnable", 0) ?? 0);
-                var server = key.GetValue("ProxyServer") as string;
-                if (enabled != 1 || !TryParseDeadLoopbackPort(server, out int port))
-                    return false;
-
-                if (IsPortListening(port))
-                    return false;
-
-                key.SetValue("ProxyEnable", 0, RegistryValueKind.DWord);
-                key.DeleteValue("ProxyServer", false);
-
-                foreach (var conn in GetProxyConnectionNames())
-                {
-                    uint autoFlags = QueryUserAutoFlags(conn);
-                    SetPerConnectionFlags(conn, PROXY_TYPE_DIRECT | autoFlags);
-                }
-
-                AnnounceSettingsChanged();
-                DebugLog.Write($"SystemProxyManager: cleared orphaned dead loopback proxy '{server}' (no listener on port {port}).");
+                var persisted = ReadPersistedState();
+                if (persisted?.Backup.HasCaptured != true || IsOwnerProcessAlive(persisted.OwnerPid)) return false;
+                ApplyPersistedBackupToMemory(persisted.Backup);
+                ClearAndRestoreProxy();
+                DebugLog.Write("Restored the Windows proxy settings from an interrupted VPN Scanner session.");
                 return true;
             }
-            catch (Exception ex)
-            {
-                DebugLog.Write($"SystemProxyManager stale proxy check warning: {ex.Message}");
-                return false;
-            }
+            finally { if (!_backup.HasCaptured) ReleaseSettingsLease(); }
         }
+    }
+
+    private void AcquireSettingsLease()
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(_backupFilePath))!);
+        try { _settingsLease = new FileStream(_backupFilePath + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+        catch (IOException ex) { throw new InvalidOperationException("Another VPN Scanner instance is using the Windows proxy, or the backup is unavailable.", ex); }
+    }
+
+    private void ReleaseSettingsLease()
+    {
+        _settingsLease?.Dispose();
+        _settingsLease = null;
     }
 
     /// <summary>
@@ -456,17 +446,34 @@ public sealed class SystemProxyManager : IDisposable
         return names;
     }
 
-    private static uint QueryUserAutoFlags(string connection)
+    private static uint? QueryConnectionFlags(string connection)
     {
         foreach (int which in new[] { INTERNET_PER_CONN_FLAGS_UI, INTERNET_PER_CONN_FLAGS })
         {
+            if (TryQueryConnectionOption(connection, which, out var value))
+                return value.dwValue;
+        }
+        return null;
+    }
+
+    private static bool TryQueryConnectionString(string connection, int option, out string? result)
+    {
+        var success = TryQueryConnectionOption(connection, option, out var value);
+        try { result = Marshal.PtrToStringUni(value.pszValue); }
+        finally { if (value.pszValue != IntPtr.Zero) GlobalFree(value.pszValue); }
+        return success;
+    }
+
+    private static bool TryQueryConnectionOption(string connection, int option, out OptionValue value)
+    {
+            value = default;
             int optSize = Marshal.SizeOf<INTERNET_PER_CONN_OPTIONW>();
             IntPtr pOpt = Marshal.AllocHGlobal(optSize);
             IntPtr pConn = string.IsNullOrEmpty(connection) ? IntPtr.Zero : Marshal.StringToHGlobalUni(connection);
 
             try
             {
-                var opt = new INTERNET_PER_CONN_OPTIONW { dwOption = which };
+                var opt = new INTERNET_PER_CONN_OPTIONW { dwOption = option };
                 Marshal.StructureToPtr(opt, pOpt, false);
 
                 var list = new INTERNET_PER_CONN_OPTION_LISTW
@@ -484,21 +491,14 @@ public sealed class SystemProxyManager : IDisposable
                 try
                 {
                     Marshal.StructureToPtr(list, pList, false);
-                    if (InternetQueryOptionW(IntPtr.Zero, INTERNET_OPTION_PER_CONNECTION_OPTION, pList, ref listSize))
-                    {
-                        var resList = Marshal.PtrToStructure<INTERNET_PER_CONN_OPTION_LISTW>(pList);
-                        var resOpt = Marshal.PtrToStructure<INTERNET_PER_CONN_OPTIONW>(resList.pOptions);
-                        return resOpt.dwValue & (PROXY_TYPE_AUTO_DETECT | PROXY_TYPE_AUTO_PROXY_URL);
-                    }
+                    var success = InternetQueryOptionW(IntPtr.Zero, INTERNET_OPTION_PER_CONNECTION_OPTION, pList, ref listSize);
+                    value = Marshal.PtrToStructure<INTERNET_PER_CONN_OPTIONW>(pOpt).Value;
+                    return success;
                 }
                 finally
                 {
                     Marshal.FreeHGlobal(pList);
                 }
-            }
-            catch
-            {
-                // Fallback to next flag
             }
             finally
             {
@@ -506,40 +506,49 @@ public sealed class SystemProxyManager : IDisposable
                 if (pConn != IntPtr.Zero)
                     Marshal.FreeHGlobal(pConn);
             }
-        }
-
-        return 0;
     }
 
-    private static bool SetPerConnectionProxy(string connection, string proxyServer)
+    private static void SetPerConnectionProxy(string connection, ConnectionProxyDetails settings, uint flags)
     {
         int optSize = Marshal.SizeOf<INTERNET_PER_CONN_OPTIONW>();
-        IntPtr pOptions = Marshal.AllocHGlobal(optSize * 2);
+        IntPtr pOptions = Marshal.AllocHGlobal(optSize * 4);
         IntPtr pConn = string.IsNullOrEmpty(connection) ? IntPtr.Zero : Marshal.StringToHGlobalUni(connection);
-        IntPtr pServerStr = Marshal.StringToHGlobalUni(proxyServer);
+        IntPtr pServer = Marshal.StringToHGlobalUni(settings.Server ?? string.Empty);
+        IntPtr pBypass = Marshal.StringToHGlobalUni(settings.Bypass ?? string.Empty);
+        IntPtr pAutoConfig = Marshal.StringToHGlobalUni(settings.AutoConfigUrl ?? string.Empty);
 
         try
         {
             var opt1 = new INTERNET_PER_CONN_OPTIONW
             {
                 dwOption = INTERNET_PER_CONN_FLAGS,
-                dwValue = PROXY_TYPE_DIRECT | PROXY_TYPE_PROXY
+                Value = new OptionValue { dwValue = flags }
             };
 
             var opt2 = new INTERNET_PER_CONN_OPTIONW
             {
                 dwOption = INTERNET_PER_CONN_PROXY_SERVER,
-                pszValue = pServerStr
+                Value = new OptionValue { pszValue = pServer }
             };
 
             Marshal.StructureToPtr(opt1, pOptions, false);
             Marshal.StructureToPtr(opt2, IntPtr.Add(pOptions, optSize), false);
+            Marshal.StructureToPtr(new INTERNET_PER_CONN_OPTIONW
+            {
+                dwOption = INTERNET_PER_CONN_PROXY_BYPASS,
+                Value = new OptionValue { pszValue = pBypass }
+            }, IntPtr.Add(pOptions, optSize * 2), false);
+            Marshal.StructureToPtr(new INTERNET_PER_CONN_OPTIONW
+            {
+                dwOption = INTERNET_PER_CONN_AUTOCONFIG_URL,
+                Value = new OptionValue { pszValue = pAutoConfig }
+            }, IntPtr.Add(pOptions, optSize * 3), false);
 
             var list = new INTERNET_PER_CONN_OPTION_LISTW
             {
                 dwSize = Marshal.SizeOf<INTERNET_PER_CONN_OPTION_LISTW>(),
                 pszConnection = pConn,
-                dwOptionCount = 2,
+                dwOptionCount = 4,
                 dwOptionError = 0,
                 pOptions = pOptions
             };
@@ -550,21 +559,20 @@ public sealed class SystemProxyManager : IDisposable
             try
             {
                 Marshal.StructureToPtr(list, pList, false);
-                return InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_PER_CONNECTION_OPTION, pList, listSize);
+                if (!InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_PER_CONNECTION_OPTION, pList, listSize))
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "Windows rejected the requested proxy settings.");
             }
             finally
             {
                 Marshal.FreeHGlobal(pList);
             }
         }
-        catch
-        {
-            return false;
-        }
         finally
         {
             Marshal.FreeHGlobal(pOptions);
-            Marshal.FreeHGlobal(pServerStr);
+            Marshal.FreeHGlobal(pServer);
+            Marshal.FreeHGlobal(pBypass);
+            Marshal.FreeHGlobal(pAutoConfig);
             if (pConn != IntPtr.Zero)
                 Marshal.FreeHGlobal(pConn);
         }
@@ -581,7 +589,7 @@ public sealed class SystemProxyManager : IDisposable
             var opt = new INTERNET_PER_CONN_OPTIONW
             {
                 dwOption = INTERNET_PER_CONN_FLAGS,
-                dwValue = flags
+                Value = new OptionValue { dwValue = flags }
             };
 
             Marshal.StructureToPtr(opt, pOptions, false);
@@ -622,7 +630,7 @@ public sealed class SystemProxyManager : IDisposable
 
     #endregion
 
-    private void SaveBackupToDisk(string appliedProxyServer)
+    private void SaveBackupToDisk(string appliedProxyServer, ProxySettingsBackup backup)
     {
         try
         {
@@ -635,7 +643,7 @@ public sealed class SystemProxyManager : IDisposable
                 OwnerPid = Environment.ProcessId,
                 AppliedProxyServer = appliedProxyServer,
                 AppliedAtUtc = DateTime.UtcNow,
-                Backup = _backup
+                Backup = backup
             };
 
             var json = JsonSerializer.Serialize(state);
@@ -645,7 +653,7 @@ public sealed class SystemProxyManager : IDisposable
         }
         catch (Exception ex)
         {
-            DebugLog.Write($"SystemProxyManager backup write warning: {ex.Message}");
+            throw new IOException("Could not save the Windows proxy backup. No proxy settings were changed.", ex);
         }
     }
 
@@ -665,16 +673,6 @@ public sealed class SystemProxyManager : IDisposable
         }
     }
 
-    private bool TryLoadBackupFromDisk()
-    {
-        var state = ReadPersistedState();
-        if (state == null || !state.Backup.HasCaptured)
-            return false;
-
-        ApplyPersistedBackupToMemory(state.Backup);
-        return true;
-    }
-
     private void ApplyPersistedBackupToMemory(ProxySettingsBackup source)
     {
         _backup.ProxyEnable = source.ProxyEnable;
@@ -685,16 +683,9 @@ public sealed class SystemProxyManager : IDisposable
         _backup.ProxiedConnections.Clear();
         foreach (var kvp in source.ProxiedConnections)
             _backup.ProxiedConnections[kvp.Key] = kvp.Value;
-    }
-
-    private void DeleteBackupFromDisk()
-    {
-        try
-        {
-            if (File.Exists(_backupFilePath))
-                File.Delete(_backupFilePath);
-        }
-        catch { }
+        _backup.ConnectionDetails.Clear();
+        foreach (var kvp in source.ConnectionDetails)
+            _backup.ConnectionDetails[kvp.Key] = kvp.Value;
     }
 
     private static bool IsOwnerProcessAlive(int pid)
@@ -710,33 +701,6 @@ public sealed class SystemProxyManager : IDisposable
         catch
         {
             return false;
-        }
-    }
-
-    private static bool TryParseDeadLoopbackPort(string? proxyServer, out int port)
-    {
-        port = 0;
-        if (string.IsNullOrWhiteSpace(proxyServer))
-            return false;
-
-        var match = Regex.Match(proxyServer.Trim(), @"^(?:https?://|socks=)?(?:127\.0\.0\.1|localhost):(\d{1,5})$", RegexOptions.IgnoreCase);
-        if (!match.Success)
-            return false;
-
-        return int.TryParse(match.Groups[1].Value, out port) && port is >= 1 and <= 65535;
-    }
-
-    private static bool IsPortListening(int port)
-    {
-        try
-        {
-            return IPGlobalProperties.GetIPGlobalProperties()
-                .GetActiveTcpListeners()
-                .Any(ep => ep.Port == port);
-        }
-        catch
-        {
-            return true; // Fail safe: assume listening if we cannot query
         }
     }
 

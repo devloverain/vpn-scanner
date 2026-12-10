@@ -88,6 +88,7 @@ public partial class MainWindow : Window
         string ConnectionStability, int LatencyJitterMs, double PacketLossPercent, int RecommendationRank);
     private ObservableCollection<ScanResult> _results = [];
     private ICollectionView? _resultsView;
+    private string? _lastConnectionError;
     private CancellationTokenSource? _scanCts;
     private ScannerEngine? _scanEngine;
     private sealed record ConnectionCountry(string Code, string Name, ImageSource? Flag, int Count);
@@ -179,8 +180,10 @@ public partial class MainWindow : Window
         CoreBridge.Instance.RoutingFaulted += message => Dispatcher.BeginInvoke(() =>
         {
             ExitCountryGlobe.SetConnectedCountry(null);
-            BottomStatusDot.Fill = (Brush)FindResource("RoseBrush");
-            BottomStatusText.Text = message;
+            var session = CoreBridge.Instance.CurrentSession;
+            var mode = session.TunEnabled ? "TUN" : "Windows proxy";
+            var node = session.Node != null ? new ScanResult(session.Node) : null;
+            ReportConnectionError(mode, node, message, showDialog: false);
             UpdateConnectionButton();
             UpdateTrayMenu();
         });
@@ -1205,8 +1208,8 @@ public partial class MainWindow : Window
         try { await ConnectNodeAsync(route.Result); }
         catch (Exception ex)
         {
-            BottomStatusDot.Fill = (Brush)FindResource("RoseBrush");
-            BottomStatusText.Text = $"Connection failed: {ex.Message}";
+            var mode = TunModeRadio.IsChecked == true ? "TUN" : "Windows proxy";
+            ReportConnectionError(mode, route.Result, ex.Message, ex);
         }
         finally
         {
@@ -1219,11 +1222,14 @@ public partial class MainWindow : Window
     {
         var tun = TunModeRadio.IsChecked == true;
         var mode = tun ? "TUN" : "Windows proxy";
+        ClearConnectionError();
         BottomStatusText.Text = $"Connecting to {selected.Node.Remark} ({mode})...";
-        var session = await CoreBridge.Instance.RouteNodeAsync(selected.Node, enableTun: tun, enableSystemProxy: !tun);
+        var session = await CoreBridge.Instance.RouteNodeAsync(selected.Node, enableTun: tun, enableSystemProxy: !tun,
+            xrayPath: ScannerSettings.ResolveXrayPath(XrayPathBox.Text));
 
         if (session.State == RoutingState.Active)
         {
+            ClearConnectionError();
             ExitCountryGlobe.SetConnectedCountry(selected.CountryCode);
             BottomStatusDot.Fill = (Brush)FindResource("EmeraldBrush");
             BottomStatusText.Text = $"Connected ({mode}): {selected.Node.Remark} • detected exit: {FormatScannedLocation(selected)} • checking active route…";
@@ -1233,11 +1239,60 @@ public partial class MainWindow : Window
         }
         else
         {
-            BottomStatusDot.Fill = (Brush)FindResource("RoseBrush");
-            BottomStatusText.Text = $"Connection failed: {session.StatusDescription}";
             UpdateTrayMenu();
-            DarkDialog.Show(this, "Connection failed", session.StatusDescription, DarkDialogKind.Error);
+            ReportConnectionError(mode, selected, session.StatusDescription);
         }
+    }
+
+    private void ClearConnectionError()
+    {
+        _lastConnectionError = null;
+        CopyErrorButton.Visibility = Visibility.Collapsed;
+        CopyErrorButton.Content = "Copy error";
+    }
+
+    private void ReportConnectionError(string mode, ScanResult? selected, string message, Exception? ex = null, bool showDialog = true)
+    {
+        var version = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "unknown";
+        var nodeInfo = selected != null
+            ? $"{selected.Node.Remark} ({selected.Node.Protocol} {selected.Node.Address}:{selected.Node.Port})"
+            : "N/A";
+        var sb = new System.Text.StringBuilder();
+        sb.AppendLine($"VPN Scanner v{version}");
+        sb.AppendLine($"Time: {DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss zzz}");
+        sb.AppendLine($"Mode: {mode}");
+        sb.AppendLine($"Node: {nodeInfo}");
+        sb.AppendLine($"Error: {message}");
+        if (ex != null)
+        {
+            sb.AppendLine();
+            sb.AppendLine($"Details: {ex}");
+        }
+
+        _lastConnectionError = sb.ToString().TrimEnd();
+        BottomStatusDot.Fill = (Brush)FindResource("RoseBrush");
+        BottomStatusText.Text = message.StartsWith("Connection failed", StringComparison.OrdinalIgnoreCase)
+            ? message
+            : $"Connection failed: {message}";
+        CopyErrorButton.Content = "Copy error";
+        CopyErrorButton.Visibility = Visibility.Visible;
+
+        if (showDialog)
+        {
+            DarkDialog.Show(this, "Connection failed", _lastConnectionError, DarkDialogKind.Error);
+        }
+    }
+
+    private void CopyConnectionError_Click(object sender, RoutedEventArgs e)
+    {
+        var text = string.IsNullOrWhiteSpace(_lastConnectionError) ? BottomStatusText.Text : _lastConnectionError;
+        if (string.IsNullOrWhiteSpace(text)) return;
+        try
+        {
+            Clipboard.SetText(text);
+            CopyErrorButton.Content = "Copied!";
+        }
+        catch { }
     }
 
     private async Task UpdateActiveExitStatusAsync(ScanResult selected)
@@ -1342,8 +1397,8 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            BottomStatusDot.Fill = (Brush)FindResource("RoseBrush");
-            BottomStatusText.Text = $"Connection failed: {ex.Message}";
+            var mode = TunModeRadio.IsChecked == true ? "TUN" : "Windows proxy";
+            ReportConnectionError(mode, route, ex.Message, ex, showDialog: IsVisible);
         }
         finally
         {
@@ -1366,7 +1421,15 @@ public partial class MainWindow : Window
 
     private async Task DisconnectRoutingAsync()
     {
-        await CoreBridge.Instance.StopRoutingAsync();
+        if (!await CoreBridge.Instance.StopRoutingAsync())
+        {
+            var session = CoreBridge.Instance.CurrentSession;
+            ReportConnectionError(session.TunEnabled ? "TUN" : "Windows proxy", null, session.StatusDescription, showDialog: false);
+            UpdateConnectionButton();
+            UpdateTrayMenu();
+            return;
+        }
+        ClearConnectionError();
         ExitCountryGlobe.SetConnectedCountry(null);
         BottomStatusDot.Fill = (Brush)FindResource("AccentBrush");
         BottomStatusText.Text = "Disconnected — Windows System Proxy restored.";

@@ -22,6 +22,7 @@ public sealed class XrayBatchRunner : IAsyncDisposable
     }
 
     public IReadOnlyList<BatchRoute> Routes { get; }
+    public bool IsRunning => !_process.HasExited;
 
     public static async Task<XrayBatchRunner> StartAsync(
         string xrayPath,

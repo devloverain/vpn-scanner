@@ -37,6 +37,7 @@ public partial class DarkDialog : Window
                 IconText.Text = "×";
                 IconText.Foreground = (Brush)FindResource("RoseBrush");
                 IconBackground.Background = new SolidColorBrush(Color.FromRgb(56, 21, 29));
+                CopyButton.Content = "Copy error";
                 break;
             default:
                 IconText.Text = "i";
