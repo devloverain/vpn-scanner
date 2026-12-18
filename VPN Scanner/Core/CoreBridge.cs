@@ -2,6 +2,7 @@
 using System.IO;
 using System.Net;
 using System.Net.Http;
+using System.Net.NetworkInformation;
 using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
@@ -79,12 +80,14 @@ public sealed class CoreBridge : IDisposable
 
     private XrayBatchRunner? _localProxy;
     private TunRunner? _localTun;
+    private CancellationTokenSource? _watchdogCts;
     private bool _isDisposed;
 
     public string BaseUrl { get; }
     public RoutingSessionInfo CurrentSession { get; private set; } = new();
     public bool IsRoutingActive => CurrentSession.State == RoutingState.Active;
     public event Action<string>? RoutingFaulted;
+    public event Action<RoutingSessionInfo, string>? SessionLost;
 
     public CoreBridge(string baseUrl = "http://127.0.0.1:9095", HttpClient? httpClient = null)
     {
@@ -430,11 +433,13 @@ public sealed class CoreBridge : IDisposable
 
         if (enableTun)
         {
+            var tunStage = "Preparing TUN mode";
             try
             {
                 DebugLog.Write($"RouteNodeAsync(TUN): connecting to {node.Protocol} {node.Address}:{node.Port} ({node.Remark})");
                 if (enableSystemProxy) throw new InvalidOperationException("Choose either TUN or system proxy mode.");
                 if (!IsRunningAsAdmin()) throw new InvalidOperationException("TUN mode requires administrator rights. Exit VPN Scanner and run it as administrator.");
+                tunStage = "Resolving server address";
                 var addresses = IPAddress.TryParse(node.Address, out var literal)
                     ? new[] { literal }
                     : await Dns.GetHostAddressesAsync(node.Address, ct).ConfigureAwait(false);
@@ -442,55 +447,49 @@ public sealed class CoreBridge : IDisposable
                     ?? addresses.FirstOrDefault()
                     ?? throw new InvalidOperationException("Could not resolve the selected server.");
                 StopLocalProxyCore();
+                tunStage = "Starting local Xray proxy";
                 _localProxy = await XrayBatchRunner.StartAsync(xrayPath,
-                    [new ScanResult(node)], 6000, ct, resolvedServer: serverAddress).ConfigureAwait(false);
+                    [new ScanResult(node)], 6000, ct, resolvedServer: serverAddress, activeRouting: true).ConfigureAwait(false);
                 var socksPort = _localProxy.Routes[0].LocalPort;
-                using (var handler = new HttpClientHandler { Proxy = new WebProxy($"socks5://127.0.0.1:{socksPort}") })
-                using (var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(10) })
-                using (var response = await client.GetAsync(new ScannerSettings().LatencyUrl, ct).ConfigureAwait(false))
-                {
-                    if (response.StatusCode != HttpStatusCode.NoContent)
-                        throw new InvalidOperationException("The selected route could not verify internet access.");
-                }
+                tunStage = "Verifying proxy route before starting TUN";
+                await VerifyProxyHttpsAsync(new WebProxy($"socks5://127.0.0.1:{socksPort}"), ct).ConfigureAwait(false);
+                tunStage = "Starting TUN adapter";
                 _localTun = await TunRunner.StartAsync(socksPort, serverAddress, ct).ConfigureAwait(false);
-                using (var handler = new HttpClientHandler { UseProxy = false })
-                using (var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(10) })
-                using (var response = await client.GetAsync(new ScannerSettings().LatencyUrl, ct).ConfigureAwait(false))
-                {
-                    if (response.StatusCode != HttpStatusCode.NoContent)
-                        throw new InvalidOperationException("TUN started but could not verify system traffic.");
-                }
+                tunStage = "Verifying system traffic through TUN";
+                await VerifyTunHttpsAsync(ct).ConfigureAwait(false);
+                var startedProxy = _localProxy;
                 var startedTun = _localTun;
+                RoutingSessionInfo activeSession;
                 lock (_lock)
                 {
-                    CurrentSession = new RoutingSessionInfo
+                    activeSession = new RoutingSessionInfo
                     {
                         State = RoutingState.Active, Node = node, TunEnabled = true,
                         LocalProxyEndpoint = $"127.0.0.1:{socksPort}",
                         StatusDescription = $"Active (TUN) - {node.Remark}"
                     };
+                    CurrentSession = activeSession;
                 }
-                startedTun.Exited += () =>
-                {
-                    if (!ReferenceEquals(_localTun, startedTun)) return;
-                    _ = Task.Run(async () =>
-                    {
-                        await StopRoutingAsync().ConfigureAwait(false);
-                        RoutingFaulted?.Invoke("The TUN engine stopped unexpectedly. Routing was disconnected.");
-                    });
-                };
-                if (!startedTun.IsRunning) throw new InvalidOperationException("TUN engine stopped during startup.");
+                if (!startedTun.IsRunning || !startedProxy.IsRunning)
+                    throw new InvalidOperationException("TUN or proxy engine stopped during startup.");
+                StartWatchdog(startedProxy, startedTun, activeSession);
                 return CurrentSession;
             }
             catch (Exception ex)
             {
-                DebugLog.WriteException("RouteNodeAsync(TUN) failed", ex);
+                DebugLog.WriteException($"RouteNodeAsync(TUN) failed ({tunStage})", ex);
                 var failedTun = Interlocked.Exchange(ref _localTun, null);
-                if (failedTun != null) await failedTun.DisposeAsync().ConfigureAwait(false);
+                if (failedTun != null)
+                {
+                    var tunErrors = failedTun.GetErrors();
+                    if (!string.IsNullOrWhiteSpace(tunErrors))
+                        DebugLog.Write($"RouteNodeAsync(TUN) sing-box output:{Environment.NewLine}{tunErrors}");
+                    await failedTun.DisposeAsync().ConfigureAwait(false);
+                }
                 StopLocalProxyCore();
                 lock (_lock)
                 {
-                    CurrentSession = new RoutingSessionInfo { State = RoutingState.Error, Node = node, StatusDescription = $"TUN failed: {ex.Message}" };
+                    CurrentSession = new RoutingSessionInfo { State = RoutingState.Error, Node = node, StatusDescription = $"TUN failed ({tunStage}): {ex.Message}" };
                     return CurrentSession;
                 }
             }
@@ -501,7 +500,7 @@ public sealed class CoreBridge : IDisposable
         {
             StopLocalProxyCore();
             var proxy = await XrayBatchRunner.StartAsync(xrayPath,
-                [new ScanResult(node)], 6000, ct, httpProxy: true).ConfigureAwait(false);
+                [new ScanResult(node)], 6000, ct, httpProxy: true, activeRouting: true).ConfigureAwait(false);
             _localProxy = proxy;
             int port = proxy.Routes[0].LocalPort;
 
@@ -516,17 +515,19 @@ public sealed class CoreBridge : IDisposable
             _ = WindowsProxyReadback.RequireManualProxy(port);
             if (!proxy.IsRunning) throw new InvalidOperationException("Xray stopped during startup.");
 
+            RoutingSessionInfo activeSession;
             lock (_lock)
             {
-                CurrentSession = new RoutingSessionInfo
+                activeSession = new RoutingSessionInfo
                 {
                     State = RoutingState.Active, Node = node, SystemProxyEnabled = true,
                     LocalProxyEndpoint = $"127.0.0.1:{port}",
                     StatusDescription = "Windows proxy and HTTPS access verified"
                 };
+                CurrentSession = activeSession;
             }
             DebugLog.Write($"Windows proxy and HTTPS access verified at 127.0.0.1:{port}.");
-            _ = WatchLocalProxyAsync(proxy);
+            StartWatchdog(proxy, tun: null, activeSession);
             return CurrentSession;
         }
         catch (Exception ex)
@@ -586,24 +587,222 @@ public sealed class CoreBridge : IDisposable
         }
     }
 
-    private async Task WatchLocalProxyAsync(XrayBatchRunner proxy)
+    private static async Task VerifyTunHttpsAsync(CancellationToken token)
     {
-        while (true)
+        var urls = new[] { new ScannerSettings().LatencyUrl, "https://www.cloudflare.com/cdn-cgi/trace" };
+        for (int round = 1; round <= 2; round++)
         {
-            await Task.Delay(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
-            await _routingGate.WaitAsync().ConfigureAwait(false);
+            using var handler = new SocketsHttpHandler
+            {
+                UseProxy = false,
+                AllowAutoRedirect = false,
+                ConnectTimeout = TimeSpan.FromSeconds(5),
+                PooledConnectionLifetime = TimeSpan.Zero
+            };
+            using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(8) };
+            using var attempts = CancellationTokenSource.CreateLinkedTokenSource(token);
+            var pending = urls.Select(url => CheckAsync(client, url, round, attempts.Token)).ToList();
+            while (pending.Count > 0)
+            {
+                var completed = await Task.WhenAny(pending).ConfigureAwait(false);
+                if (await completed.ConfigureAwait(false))
+                {
+                    await attempts.CancelAsync().ConfigureAwait(false);
+                    return;
+                }
+                pending.Remove(completed);
+            }
+            token.ThrowIfCancellationRequested();
+            if (round < 2)
+                await Task.Delay(1000, token).ConfigureAwait(false);
+        }
+
+        throw new InvalidOperationException("TUN started but could not verify system traffic. Try another server or check your firewall/network settings.");
+
+        static async Task<bool> CheckAsync(HttpClient client, string url, int round, CancellationToken ct)
+        {
             try
             {
-                if (!ReferenceEquals(_localProxy, proxy) || !IsRoutingActive) return;
-                if (proxy.IsRunning) continue;
-                var restored = await StopRoutingCoreAsync(default).ConfigureAwait(false);
-                RoutingFaulted?.Invoke(restored
-                    ? "The proxy engine stopped. The previous Windows proxy settings were restored."
-                    : CurrentSession.StatusDescription);
-                return;
+                using var response = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+                if (!response.IsSuccessStatusCode)
+                    DebugLog.Write($"TUN HTTPS check (round {round}) at {new Uri(url).Host}: HTTP {(int)response.StatusCode}.");
+                return response.IsSuccessStatusCode;
             }
-            finally { _routingGate.Release(); }
+            catch (HttpRequestException ex)
+            {
+                DebugLog.Write($"TUN HTTPS check (round {round}) at {new Uri(url).Host}: {ex.HttpRequestError} ({ex.Message}).");
+                return false;
+            }
+            catch (OperationCanceledException)
+            {
+                if (!ct.IsCancellationRequested)
+                    DebugLog.Write($"TUN HTTPS check (round {round}) at {new Uri(url).Host}: timed out.");
+                return false;
+            }
         }
+    }
+
+    private void StartWatchdog(XrayBatchRunner proxy, TunRunner? tun, RoutingSessionInfo session)
+    {
+        StopWatchdog();
+        var cts = new CancellationTokenSource();
+        _watchdogCts = cts;
+        _ = WatchActiveSessionAsync(proxy, tun, session, cts.Token);
+    }
+
+    private void StopWatchdog()
+    {
+        var previous = Interlocked.Exchange(ref _watchdogCts, null);
+        if (previous != null)
+        {
+            try { previous.Cancel(); } catch { }
+            previous.Dispose();
+        }
+    }
+
+    private async Task WatchActiveSessionAsync(
+        XrayBatchRunner proxy,
+        TunRunner? tun,
+        RoutingSessionInfo session,
+        CancellationToken ct)
+    {
+        var networkChanged = 0;
+        void OnNetworkChanged(object? sender, EventArgs e) => Interlocked.Exchange(ref networkChanged, 1);
+        void OnAvailabilityChanged(object? sender, NetworkAvailabilityEventArgs e) => Interlocked.Exchange(ref networkChanged, 1);
+
+        NetworkChange.NetworkAddressChanged += OnNetworkChanged;
+        NetworkChange.NetworkAvailabilityChanged += OnAvailabilityChanged;
+
+        var consecutiveFailures = 0;
+        var lastProbeTick = Environment.TickCount64;
+        const int ProbeIntervalMs = 20_000;
+        const int MaxConsecutiveFailures = 3;
+
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(2), ct).ConfigureAwait(false);
+
+                string? faultReason = null;
+
+                await _routingGate.WaitAsync(ct).ConfigureAwait(false);
+                try
+                {
+                    if (!ReferenceEquals(_localProxy, proxy) ||
+                        (tun != null && !ReferenceEquals(_localTun, tun)) ||
+                        !IsRoutingActive)
+                    {
+                        return;
+                    }
+
+                    if (!proxy.IsRunning)
+                    {
+                        faultReason = tun != null
+                            ? "The proxy engine (Xray) stopped unexpectedly in TUN mode."
+                            : "The proxy engine stopped. The previous Windows proxy settings were restored.";
+                    }
+                    else if (tun != null && !tun.IsRunning)
+                    {
+                        faultReason = "The TUN engine stopped unexpectedly. Routing was disconnected.";
+                    }
+                }
+                finally { _routingGate.Release(); }
+
+                if (faultReason == null)
+                {
+                    var now = Environment.TickCount64;
+                    var netTriggered = Interlocked.Exchange(ref networkChanged, 0) == 1;
+                    if (netTriggered || now - lastProbeTick >= ProbeIntervalMs)
+                    {
+                        if (netTriggered)
+                        {
+                            // Brief grace period for Wi-Fi/Ethernet handoff before probing.
+                            await Task.Delay(TimeSpan.FromSeconds(2), ct).ConfigureAwait(false);
+                        }
+
+                        lastProbeTick = Environment.TickCount64;
+                        var port = proxy.Routes[0].LocalPort;
+                        var healthy = await ProbeLocalProxyHealthAsync(port, isSocks: tun != null, ct).ConfigureAwait(false);
+                        if (healthy)
+                        {
+                            consecutiveFailures = 0;
+                        }
+                        else
+                        {
+                            consecutiveFailures++;
+                            DebugLog.Write($"Watchdog health check failed ({consecutiveFailures}/{MaxConsecutiveFailures}) on port {port}.");
+                            if (consecutiveFailures >= MaxConsecutiveFailures)
+                            {
+                                faultReason = "The active VPN route stopped responding (3 consecutive health checks failed).";
+                            }
+                            else
+                            {
+                                // Retry sooner on failure (after 4s instead of waiting a full 20s).
+                                lastProbeTick = Environment.TickCount64 - (ProbeIntervalMs - 4_000);
+                            }
+                        }
+                    }
+                }
+
+                if (faultReason != null)
+                {
+                    await _routingGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+                    bool restored;
+                    try
+                    {
+                        if (!ReferenceEquals(_localProxy, proxy) ||
+                            (tun != null && !ReferenceEquals(_localTun, tun)) ||
+                            !IsRoutingActive)
+                        {
+                            return;
+                        }
+                        restored = await StopRoutingCoreAsync(CancellationToken.None).ConfigureAwait(false);
+                    }
+                    finally { _routingGate.Release(); }
+
+                    var finalMessage = restored ? faultReason : CurrentSession.StatusDescription;
+                    if (SessionLost != null)
+                        SessionLost.Invoke(session, finalMessage);
+                    else
+                        RoutingFaulted?.Invoke(finalMessage);
+                    return;
+                }
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // Normal shutdown/disconnect.
+        }
+        finally
+        {
+            NetworkChange.NetworkAddressChanged -= OnNetworkChanged;
+            NetworkChange.NetworkAvailabilityChanged -= OnAvailabilityChanged;
+        }
+    }
+
+    private static async Task<bool> ProbeLocalProxyHealthAsync(int port, bool isSocks, CancellationToken ct)
+    {
+        var proxyUri = isSocks ? $"socks5://127.0.0.1:{port}" : $"http://127.0.0.1:{port}";
+        using var handler = new HttpClientHandler
+        {
+            UseProxy = true,
+            Proxy = new WebProxy(proxyUri),
+            AllowAutoRedirect = false
+        };
+        using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(6) };
+        var urls = new[] { "https://cp.cloudflare.com/generate_204", "https://www.google.com/generate_204" };
+        foreach (var url in urls)
+        {
+            try
+            {
+                using var response = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+                if (response.IsSuccessStatusCode) return true;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch { }
+        }
+        return false;
     }
 
     /// <summary>
@@ -634,6 +833,7 @@ public sealed class CoreBridge : IDisposable
 
     private async Task<bool> StopRoutingCoreAsync(CancellationToken ct)
     {
+        StopWatchdog();
         var wasBridge = CurrentSession.UsingBridgeApi;
         lock (_lock)
         {
@@ -691,6 +891,7 @@ public sealed class CoreBridge : IDisposable
 
     private void StopRoutingSync()
     {
+        StopWatchdog();
         try { SystemProxyManager.Instance.ClearAndRestoreProxy(); }
         catch (Exception ex) { DebugLog.WriteException("Restoring the Windows proxy during shutdown", ex); }
         var tun = Interlocked.Exchange(ref _localTun, null);

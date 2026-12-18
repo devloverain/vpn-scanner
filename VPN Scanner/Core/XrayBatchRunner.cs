@@ -30,7 +30,8 @@ public sealed class XrayBatchRunner : IAsyncDisposable
         int startupTimeoutMs,
         CancellationToken cancellationToken,
         bool httpProxy = false,
-        IPAddress? resolvedServer = null)
+        IPAddress? resolvedServer = null,
+        bool activeRouting = false)
     {
         if (results.Count == 0)
         {
@@ -48,7 +49,7 @@ public sealed class XrayBatchRunner : IAsyncDisposable
         var tempDirectory = Path.Combine(Path.GetTempPath(), "VpnScanner");
         Directory.CreateDirectory(tempDirectory);
         var configPath = Path.Combine(tempDirectory, $"xray-test-{Guid.NewGuid():N}.json");
-        var config = XrayConfigBuilder.Build(routes, httpProxy);
+        var config = XrayConfigBuilder.Build(routes, httpProxy, activeRouting);
         if (resolvedServer != null)
         {
             if (routes.Length != 1) throw new ArgumentException("A resolved server is valid only for a single route.");

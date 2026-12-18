@@ -177,6 +177,7 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         InitializeTrayIcon();
+        CoreBridge.Instance.SessionLost += (failedSession, message) => Dispatcher.BeginInvoke(() => _ = HandleSessionLostAsync(failedSession, message));
         CoreBridge.Instance.RoutingFaulted += message => Dispatcher.BeginInvoke(() =>
         {
             ExitCountryGlobe.SetConnectedCountry(null);
@@ -707,7 +708,7 @@ public partial class MainWindow : Window
     {
         _scanCts = new CancellationTokenSource();
         var token = _scanCts.Token;
-        ScanAllButton.Visibility = ScanMoreButton.Visibility = Visibility.Collapsed;
+        ScanAllButton.Visibility = ScanMoreButton.Visibility = RetestSavedButton.Visibility = Visibility.Collapsed;
         CancelScanButton.Visibility = Visibility.Visible;
         RefreshLocationsButton.IsEnabled = false;
         try
@@ -760,6 +761,64 @@ public partial class MainWindow : Window
             CancelScanButton.Visibility = Visibility.Collapsed;
             ScanAllButton.Visibility = Visibility.Visible;
             ScanMoreButton.Visibility = engine.CanScanMore ? Visibility.Visible : Visibility.Collapsed;
+            RetestSavedButton.Visibility = _results.Any(result => result.IsXraySupported) ? Visibility.Visible : Visibility.Collapsed;
+            RefreshLocationsButton.IsEnabled = _results.Any(result => result.FunctionalPassed && result.IsXraySupported);
+        }
+    }
+
+    private async void RetestSaved_Click(object sender, RoutedEventArgs e)
+    {
+        if (_scanCts != null) return;
+        var candidates = _results.Where(result => result.IsXraySupported).ToList();
+        if (candidates.Count == 0)
+        {
+            BottomStatusText.Text = "No saved or scanned configs are available to re-test.";
+            return;
+        }
+
+        _scanCts = new CancellationTokenSource();
+        var token = _scanCts.Token;
+        ScanAllButton.Visibility = Visibility.Collapsed;
+        ScanMoreButton.Visibility = Visibility.Collapsed;
+        RetestSavedButton.Visibility = Visibility.Collapsed;
+        CancelScanButton.Visibility = Visibility.Visible;
+        RefreshLocationsButton.IsEnabled = false;
+        PipelinePhaseText.Text = $"Quick re-testing {candidates.Count:N0} configs...";
+        var engine = _scanEngine ??= new ScannerEngine();
+        engine.ProgressChanged += OnLocationRefreshProgress;
+        try
+        {
+            var settings = BuildSettings(null);
+            var working = await Task.Run(() => engine.RetestExistingAsync(candidates, settings, token));
+            UpdateServerDisplayNames();
+            _resultsView?.Refresh();
+            UpdateDashboardMetrics();
+            RefreshConnectionCountries();
+            await SaveScanSnapshotAsync();
+            PipelinePhaseText.Text = $"Quick re-test complete: {working.Count:N0} of {candidates.Count:N0} configs still working.";
+        }
+        catch (OperationCanceledException)
+        {
+            _resultsView?.Refresh();
+            UpdateDashboardMetrics();
+            RefreshConnectionCountries();
+            await SaveScanSnapshotAsync();
+            PipelinePhaseText.Text = "Quick re-test stopped; completed results were kept.";
+        }
+        catch (Exception ex)
+        {
+            DebugLog.WriteException("Quick re-test failed", ex);
+            PipelinePhaseText.Text = $"Quick re-test failed: {ex.Message}";
+        }
+        finally
+        {
+            engine.ProgressChanged -= OnLocationRefreshProgress;
+            _scanCts.Dispose();
+            _scanCts = null;
+            CancelScanButton.Visibility = Visibility.Collapsed;
+            ScanAllButton.Visibility = Visibility.Visible;
+            ScanMoreButton.Visibility = engine.CanScanMore ? Visibility.Visible : Visibility.Collapsed;
+            RetestSavedButton.Visibility = _results.Any(result => result.IsXraySupported) ? Visibility.Visible : Visibility.Collapsed;
             RefreshLocationsButton.IsEnabled = _results.Any(result => result.FunctionalPassed && result.IsXraySupported);
         }
     }
@@ -846,6 +905,9 @@ public partial class MainWindow : Window
         _selectedCountryCode = null;
         RefreshConnectionCountries();
         RefreshLocationsButton.IsEnabled = _results.Any(result => result.FunctionalPassed && result.IsXraySupported);
+        RetestSavedButton.Visibility = _scanCts == null && _results.Any(result => result.IsXraySupported)
+            ? Visibility.Visible
+            : Visibility.Collapsed;
     }
 
     private void LoadSavedScanSnapshot()
@@ -1241,6 +1303,108 @@ public partial class MainWindow : Window
         {
             UpdateTrayMenu();
             ReportConnectionError(mode, selected, session.StatusDescription);
+        }
+    }
+
+    private async Task HandleSessionLostAsync(RoutingSessionInfo failedSession, string message)
+    {
+        var mode = failedSession.TunEnabled ? "TUN" : "Windows proxy";
+        ExitCountryGlobe.SetConnectedCountry(null);
+        UpdateConnectionButton();
+        UpdateTrayMenu();
+
+        if (_connecting || _allowClose)
+        {
+            return;
+        }
+
+        // Demote the failed route so it is not chosen again.
+        ScanResult? failedItem = null;
+        if (failedSession.Node != null)
+        {
+            failedItem = _results.FirstOrDefault(r =>
+                string.Equals(r.Node.DedupKey, failedSession.Node.DedupKey, StringComparison.OrdinalIgnoreCase));
+            if (failedItem != null)
+            {
+                failedItem.LatencyMs = null;
+                failedItem.SuccessfulRequests = 0;
+                failedItem.Status = "Disconnected • failed";
+                failedItem.FailureReason = message;
+            }
+        }
+
+        // Select up to 3 fallback candidates: same country first, then highest quality overall.
+        var preferredCountry = failedItem?.CountryCode;
+        var candidates = _results
+            .Where(r => r.FunctionalPassed && r.IsXraySupported &&
+                        (failedSession.Node == null || !string.Equals(r.Node.DedupKey, failedSession.Node.DedupKey, StringComparison.OrdinalIgnoreCase)))
+            .OrderByDescending(r => !string.IsNullOrWhiteSpace(preferredCountry) &&
+                                    string.Equals(r.CountryCode, preferredCountry, StringComparison.OrdinalIgnoreCase))
+            .ThenByDescending(r => r.QualityScore)
+            .ThenByDescending(r => r.SpeedMbps ?? 0)
+            .ThenBy(r => r.LatencyMs ?? int.MaxValue)
+            .Take(3)
+            .ToList();
+
+        if (candidates.Count == 0)
+        {
+            var node = failedSession.Node != null ? new ScanResult(failedSession.Node) : null;
+            ReportConnectionError(mode, node, message, showDialog: false);
+            return;
+        }
+
+        _connecting = true;
+        UpdateConnectionButton();
+        try
+        {
+            var xrayPath = ScannerSettings.ResolveXrayPath(XrayPathBox.Text);
+            for (var i = 0; i < candidates.Count; i++)
+            {
+                var candidate = candidates[i];
+                BottomStatusDot.Fill = (Brush)FindResource("SkyBrush");
+                BottomStatusText.Text = $"Route dropped — auto-switching to fallback {i + 1}/{candidates.Count}: {candidate.Node.Remark} ({mode})...";
+                DebugLog.Write($"Auto-failover attempt {i + 1}/{candidates.Count} to {candidate.Node.Address}:{candidate.Node.Port}");
+
+                var session = await CoreBridge.Instance.RouteNodeAsync(
+                    candidate.Node,
+                    enableTun: failedSession.TunEnabled,
+                    enableSystemProxy: failedSession.SystemProxyEnabled,
+                    xrayPath: xrayPath);
+
+                if (session.State == RoutingState.Active)
+                {
+                    ClearConnectionError();
+                    ExitCountryGlobe.SetConnectedCountry(candidate.CountryCode);
+                    BottomStatusDot.Fill = (Brush)FindResource("EmeraldBrush");
+                    BottomStatusText.Text = $"Auto-switched ({mode}): {candidate.Node.Remark} • exit: {FormatScannedLocation(candidate)}";
+                    UpdateConnectionButton();
+                    UpdateTrayMenu();
+                    _ = UpdateActiveExitStatusAsync(candidate);
+                    return;
+                }
+
+                candidate.LatencyMs = null;
+                candidate.SuccessfulRequests = 0;
+                candidate.Status = "Failover failed";
+                candidate.FailureReason = session.StatusDescription;
+            }
+
+            var failedNode = failedSession.Node != null ? new ScanResult(failedSession.Node) : null;
+            ReportConnectionError(mode, failedNode, $"{message} Auto-failover tried {candidates.Count} backup routes without success.", showDialog: false);
+        }
+        catch (Exception ex)
+        {
+            DebugLog.WriteException("Auto-failover failed", ex);
+            var failedNode = failedSession.Node != null ? new ScanResult(failedSession.Node) : null;
+            ReportConnectionError(mode, failedNode, $"{message} Failover error: {ex.Message}", showDialog: false);
+        }
+        finally
+        {
+            _connecting = false;
+            UpdateConnectionButton();
+            UpdateTrayMenu();
+            _resultsView?.Refresh();
+            RefreshConnectionCountries();
         }
     }
 

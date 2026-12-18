@@ -61,6 +61,65 @@ public sealed class ScannerEngine : IDisposable
             : RunGeoPhaseAsync(candidates, settings, cancellationToken);
     }
 
+    public async Task<IReadOnlyList<ScanResult>> RetestExistingAsync(
+        IReadOnlyList<ScanResult> existingResults,
+        ScannerSettings settings,
+        CancellationToken cancellationToken)
+    {
+        if (existingResults.Count == 0) return [];
+        if (string.IsNullOrWhiteSpace(settings.XrayPath) || !File.Exists(settings.XrayPath))
+            throw new FileNotFoundException("xray.exe was not found. Select the Xray executable first.", settings.XrayPath);
+
+        _tcpProbeService.ClearCache();
+        var candidates = existingResults.Where(r => r.Node.IsXraySupported).ToList();
+        if (candidates.Count == 0) return [];
+
+        foreach (var item in candidates)
+        {
+            item.Status = "Re-testing";
+            item.FailureReason = string.Empty;
+            item.TcpMs = null;
+            item.LatencyMs = null;
+            item.SuccessfulRequests = 0;
+            item.AttemptedRequests = 0;
+        }
+
+        await RunTcpPhaseAsync(candidates, settings, cancellationToken).ConfigureAwait(false);
+        var tcpPassed = candidates.Where(r => r.TcpPassed).ToList();
+        if (tcpPassed.Count == 0) return [];
+
+        var verifySettings = CloneSettings(settings);
+        verifySettings.LatencyAttempts = 3;
+        verifySettings.MinimumSuccessfulRequests = 2;
+        verifySettings.HttpTimeoutSeconds = Math.Min(5, settings.HttpTimeoutSeconds);
+        await RunFunctionalPhaseAsync(tcpPassed, verifySettings, "Quick Re-test", cancellationToken).ConfigureAwait(false);
+
+        var worked = tcpPassed.Where(r => r.FunctionalPassed).ToList();
+        if (settings.EnableGeoLookup && worked.Count > 0)
+        {
+            var missingGeo = worked.Where(r => string.IsNullOrWhiteSpace(r.CountryCode)).ToList();
+            if (missingGeo.Count > 0)
+            {
+                await RunGeoPhaseAsync(missingGeo, settings, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        var ordered = SortWorked(worked).ToList();
+        for (var i = 0; i < ordered.Count; i++)
+        {
+            ordered[i].RecommendationRank = i < RecommendationCount ? i + 1 : int.MaxValue;
+        }
+
+        if (!string.IsNullOrWhiteSpace(settings.OutputFile))
+        {
+            await ResultWriter.WriteAsync(settings.OutputFile, ordered, existingResults, cancellationToken).ConfigureAwait(false);
+        }
+
+        Report("Completed", ordered.Count, candidates.Count, ordered.Count,
+            $"Quick re-test complete: {ordered.Count:N0}/{candidates.Count:N0} configs still working.");
+        return ordered;
+    }
+
     public static Task SavePartialResultsAsync(
         string outputFile,
         IReadOnlyList<ScanResult> results,

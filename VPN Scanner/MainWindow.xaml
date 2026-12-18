@@ -63,6 +63,7 @@
                         </StackPanel>
                     </Button>
                     <Button x:Name="ScanMoreButton" Style="{StaticResource SecondaryButtonStyle}" Content="Scan more" Click="ScanMore_Click" Padding="12,8" Margin="0,0,0,12" Visibility="Collapsed"/>
+                    <Button x:Name="RetestSavedButton" Style="{StaticResource SecondaryButtonStyle}" Content="Quick re-test" Click="RetestSaved_Click" Padding="12,8" Margin="0,0,0,12" Visibility="Collapsed" ToolTip="Re-test currently loaded/saved configs without downloading feeds"/>
                     <Button x:Name="CancelScanButton" Style="{StaticResource DangerButtonStyle}" Content="Stop scan" Click="CancelScan_Click" Padding="12,8" Margin="0,0,0,12" Visibility="Collapsed"/>
                     <Button x:Name="DashboardNavBtn" Style="{StaticResource SidebarNavButtonStyle}" Click="BackToMain_Click" Tag="Active" Margin="0,0,0,4">
                         <StackPanel Orientation="Horizontal">

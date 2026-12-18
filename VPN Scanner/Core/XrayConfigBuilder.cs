@@ -12,11 +12,30 @@ public static class XrayConfigBuilder
         PropertyNamingPolicy = null
     };
 
-    public static string Build(IReadOnlyList<BatchRoute> routes, bool httpProxy = false)
+    public static string Build(IReadOnlyList<BatchRoute> routes, bool httpProxy = false, bool activeRouting = false)
     {
         var inbounds = new List<object>(routes.Count);
         var outbounds = new List<object>(routes.Count + 2);
-        var rules = new List<object>(routes.Count);
+        var rules = new List<object>(routes.Count + (activeRouting ? 2 : 0));
+
+        if (activeRouting)
+        {
+            // Reject QUIC (UDP/443) so browsers/YouTube immediately fall back to reliable TCP/HTTP2
+            // instead of stalling on CDN/proxy servers that drop UDP.
+            rules.Add(new Dictionary<string, object?>
+            {
+                ["type"] = "field",
+                ["protocol"] = new[] { "quic" },
+                ["outboundTag"] = "block"
+            });
+            rules.Add(new Dictionary<string, object?>
+            {
+                ["type"] = "field",
+                ["network"] = "udp",
+                ["port"] = "443",
+                ["outboundTag"] = "block"
+            });
+        }
 
         foreach (var route in routes)
         {
@@ -31,13 +50,20 @@ public static class XrayConfigBuilder
                     ["auth"] = "noauth",
                     ["udp"] = true
                 },
-                ["sniffing"] = new Dictionary<string, object?>
-                {
-                    ["enabled"] = false
-                }
+                ["sniffing"] = activeRouting
+                    ? new Dictionary<string, object?>
+                    {
+                        ["enabled"] = true,
+                        ["destOverride"] = new[] { "http", "tls", "quic" },
+                        ["routeOnly"] = true
+                    }
+                    : new Dictionary<string, object?>
+                    {
+                        ["enabled"] = false
+                    }
             });
 
-            outbounds.Add(BuildOutbound(route.Result.Node, route.OutboundTag));
+            outbounds.Add(BuildOutbound(route.Result.Node, route.OutboundTag, activeRouting));
             rules.Add(new Dictionary<string, object?>
             {
                 ["type"] = "field",
@@ -75,20 +101,20 @@ public static class XrayConfigBuilder
         return JsonSerializer.Serialize(root, JsonOptions);
     }
 
-    private static Dictionary<string, object?> BuildOutbound(ProxyNode node, string tag)
+    private static Dictionary<string, object?> BuildOutbound(ProxyNode node, string tag, bool activeRouting)
     {
         var proto = node.Protocol.ToLowerInvariant();
         return proto switch
         {
-            "vless" => BuildVlessOutbound(node, tag),
-            "vmess" => BuildVmessOutbound(node, tag),
-            "trojan" => BuildTrojanOutbound(node, tag),
-            "shadowsocks" or "ss" => BuildShadowsocksOutbound(node, tag),
+            "vless" => BuildVlessOutbound(node, tag, activeRouting),
+            "vmess" => BuildVmessOutbound(node, tag, activeRouting),
+            "trojan" => BuildTrojanOutbound(node, tag, activeRouting),
+            "shadowsocks" or "ss" => BuildShadowsocksOutbound(node, tag, activeRouting),
             _ => throw new NotSupportedException($"Protocol {node.Protocol} is not supported by the Xray configuration builder.")
         };
     }
 
-    private static Dictionary<string, object?> BuildVlessOutbound(ProxyNode node, string tag)
+    private static Dictionary<string, object?> BuildVlessOutbound(ProxyNode node, string tag, bool activeRouting)
     {
         var user = new Dictionary<string, object?>
         {
@@ -116,7 +142,7 @@ public static class XrayConfigBuilder
                     }
                 }
             },
-            ["streamSettings"] = BuildStreamSettings(node),
+            ["streamSettings"] = BuildStreamSettings(node, activeRouting),
             ["mux"] = new Dictionary<string, object?>
             {
                 ["enabled"] = false,
@@ -125,7 +151,7 @@ public static class XrayConfigBuilder
         };
     }
 
-    private static Dictionary<string, object?> BuildVmessOutbound(ProxyNode node, string tag)
+    private static Dictionary<string, object?> BuildVmessOutbound(ProxyNode node, string tag, bool activeRouting)
     {
         var user = new Dictionary<string, object?>
         {
@@ -150,7 +176,7 @@ public static class XrayConfigBuilder
                     }
                 }
             },
-            ["streamSettings"] = BuildStreamSettings(node),
+            ["streamSettings"] = BuildStreamSettings(node, activeRouting),
             ["mux"] = new Dictionary<string, object?>
             {
                 ["enabled"] = false,
@@ -159,7 +185,7 @@ public static class XrayConfigBuilder
         };
     }
 
-    private static Dictionary<string, object?> BuildTrojanOutbound(ProxyNode node, string tag)
+    private static Dictionary<string, object?> BuildTrojanOutbound(ProxyNode node, string tag, bool activeRouting)
     {
         var server = new Dictionary<string, object?>
         {
@@ -176,7 +202,7 @@ public static class XrayConfigBuilder
             {
                 ["servers"] = new object[] { server }
             },
-            ["streamSettings"] = BuildStreamSettings(node),
+            ["streamSettings"] = BuildStreamSettings(node, activeRouting),
             ["mux"] = new Dictionary<string, object?>
             {
                 ["enabled"] = false,
@@ -185,7 +211,7 @@ public static class XrayConfigBuilder
         };
     }
 
-    private static Dictionary<string, object?> BuildShadowsocksOutbound(ProxyNode node, string tag)
+    private static Dictionary<string, object?> BuildShadowsocksOutbound(ProxyNode node, string tag, bool activeRouting)
     {
         var server = new Dictionary<string, object?>
         {
@@ -205,16 +231,16 @@ public static class XrayConfigBuilder
             }
         };
 
-        // Emit stream settings only if Shadowsocks has plugins/transports configured
-        if (node.Network is "ws" or "grpc" or "httpupgrade" or "xhttp" || node.Security is "tls")
+        // Emit stream settings if Shadowsocks has plugins/transports or active routing keep-alive
+        if (activeRouting || node.Network is "ws" or "grpc" or "httpupgrade" or "xhttp" || node.Security is "tls")
         {
-            outbound["streamSettings"] = BuildStreamSettings(node);
+            outbound["streamSettings"] = BuildStreamSettings(node, activeRouting);
         }
 
         return outbound;
     }
 
-    private static Dictionary<string, object?> BuildStreamSettings(ProxyNode node)
+    private static Dictionary<string, object?> BuildStreamSettings(ProxyNode node, bool activeRouting)
     {
         var network = node.Network.Equals("raw", StringComparison.OrdinalIgnoreCase) ? "tcp" : node.Network;
         var stream = new Dictionary<string, object?>
@@ -222,6 +248,17 @@ public static class XrayConfigBuilder
             ["network"] = network,
             ["security"] = node.Security is "tls" or "reality" ? node.Security : "none"
         };
+
+        if (activeRouting)
+        {
+            // Prevent NAT idle timeouts (2-3 min drops) and lower interactive latency.
+            stream["sockopt"] = new Dictionary<string, object?>
+            {
+                ["tcpKeepAliveIdle"] = 60,
+                ["tcpKeepAliveInterval"] = 15,
+                ["tcpNoDelay"] = true
+            };
+        }
 
         if (node.Security == "tls")
         {
@@ -278,6 +315,12 @@ public static class XrayConfigBuilder
                     ["serviceName"] = node.ServiceName,
                     ["multiMode"] = node.Mode.Equals("multi", StringComparison.OrdinalIgnoreCase)
                 };
+                if (activeRouting)
+                {
+                    grpc["idle_timeout"] = 60;
+                    grpc["health_check_timeout"] = 20;
+                    grpc["permit_without_stream"] = false;
+                }
                 if (!string.IsNullOrWhiteSpace(node.Authority))
                 {
                     grpc["authority"] = node.Authority;

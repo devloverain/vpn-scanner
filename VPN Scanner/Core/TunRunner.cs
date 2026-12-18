@@ -68,23 +68,47 @@ public sealed class TunRunner : IAsyncDisposable
             throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "Cannot protect the TUN process lifecycle.");
     }
 
+    [DllImport("dnsapi.dll", EntryPoint = "DnsFlushResolverCache")]
+    private static extern bool DnsFlushResolverCache();
+
+    private static void TryFlushDnsCache()
+    {
+        try { _ = DnsFlushResolverCache(); }
+        catch { }
+    }
+
     public static string BuildConfig(int socksPort, IPAddress serverAddress, string interfaceName)
     {
-        var prefix = serverAddress.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork ? 32 : 128;
+        var excludeAddresses = new List<string>
+        {
+            "127.0.0.0/8",
+            "10.0.0.0/8",
+            "192.168.0.0/16",
+            "169.254.0.0/16"
+        };
+        if (serverAddress.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+        {
+            excludeAddresses.Insert(0, $"{serverAddress}/32");
+        }
+
         return JsonSerializer.Serialize(new
         {
             log = new { level = "warn", timestamp = true },
             dns = new
             {
-                servers = new[] { new { type = "https", tag = "dns-remote", server = "1.1.1.1", detour = "proxy" } },
-                final = "dns-remote"
+                servers = new[]
+                {
+                    new { type = "https", tag = "dns-remote", server = "1.1.1.1", detour = "proxy" }
+                },
+                final = "dns-remote",
+                strategy = "ipv4_only"
             },
             inbounds = new[] { new
             {
                 type = "tun", tag = "tun-in", interface_name = interfaceName,
-                address = new[] { "172.19.0.1/30", "fdfe:dcba:9876::1/126" },
-                mtu = 1500, auto_route = true, strict_route = true,
-                route_exclude_address = new[] { $"{serverAddress}/{prefix}", "127.0.0.0/8", "::1/128" }
+                address = new[] { "172.19.0.1/30" },
+                mtu = 1400, auto_route = true, strict_route = true, stack = "gvisor",
+                route_exclude_address = excludeAddresses
             } },
             outbounds = new[] { new
             {
@@ -94,7 +118,13 @@ public sealed class TunRunner : IAsyncDisposable
             route = new
             {
                 auto_detect_interface = true,
-                rules = new[] { new { port = 53, action = "hijack-dns" } },
+                rules = new object[]
+                {
+                    new { action = "sniff" },
+                    new { port = 53, action = "hijack-dns" },
+                    new { protocol = "quic", action = "reject" },
+                    new { network = "udp", port = 443, action = "reject" }
+                },
                 final = "proxy"
             }
         });
@@ -141,6 +171,7 @@ public sealed class TunRunner : IAsyncDisposable
                 {
                     await Task.Delay(1500, timeout.Token).ConfigureAwait(false);
                     if (process.HasExited) throw new InvalidOperationException($"TUN engine exited: {runner.GetErrors()}");
+                    TryFlushDnsCache();
                     return runner;
                 }
                 await Task.Delay(250, timeout.Token).ConfigureAwait(false);
@@ -156,6 +187,7 @@ public sealed class TunRunner : IAsyncDisposable
     private void RecordError(string? line)
     {
         if (string.IsNullOrWhiteSpace(line)) return;
+        DebugLog.Write($"sing-box: {line}");
         lock (_errors)
         {
             _errors.AppendLine(line);
@@ -163,7 +195,7 @@ public sealed class TunRunner : IAsyncDisposable
         }
     }
 
-    private string GetErrors()
+    public string GetErrors()
     {
         lock (_errors) return _errors.ToString().Trim();
     }
@@ -183,6 +215,7 @@ public sealed class TunRunner : IAsyncDisposable
         {
             _process.Dispose();
             _job?.Dispose();
+            TryFlushDnsCache();
             try { File.Delete(_configPath); } catch (IOException) { }
         }
     }
